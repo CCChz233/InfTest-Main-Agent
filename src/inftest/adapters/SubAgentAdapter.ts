@@ -47,6 +47,7 @@ export type InvokeSubAgentInput = {
   timeout_seconds?: number
   extra_args?: Record<string, string | number | boolean>
   adapter_script?: string
+  invoke_key?: string
 }
 
 export type InvokeSubAgentOutput = {
@@ -78,7 +79,14 @@ type EnvLaunchOverride = {
   cwd: string
 } | null
 
-function processKey(taskId: string, agentName: SubAgentName): string {
+function processKey(
+  taskId: string,
+  agentName: SubAgentName,
+  invokeKey?: string,
+): string {
+  if (invokeKey && agentName === 'test_executor') {
+    return `${taskId}:${agentName}:${invokeKey}`
+  }
   return `${taskId}:${agentName}`
 }
 
@@ -131,6 +139,19 @@ export function getRunningSubAgentKeys(taskId?: string): string[] {
   return keys.filter(key => key.startsWith(`${taskId}:`))
 }
 
+/** Test-only hook to register fake subprocess handles. */
+export function registerRunningSubAgentForTest(
+  key: string,
+  proc: Pick<RunningSubprocess, 'kill'>,
+): void {
+  runningProcesses.set(key, proc as RunningSubprocess)
+}
+
+/** Test-only hook to reset registered subprocess handles. */
+export function clearRunningSubAgentsForTest(): void {
+  runningProcesses.clear()
+}
+
 export function terminateRunningSubAgents(
   taskId: string,
   agentName?: SubAgentName,
@@ -138,8 +159,12 @@ export function terminateRunningSubAgents(
   const terminated: string[] = []
   for (const [key, proc] of runningProcesses.entries()) {
     if (!key.startsWith(`${taskId}:`)) continue
-    if (agentName && key !== processKey(taskId, agentName)) continue
+    if (agentName) {
+      const prefix = `${taskId}:${agentName}`
+      if (key !== prefix && !key.startsWith(`${prefix}:`)) continue
+    }
     proc.kill('SIGTERM')
+    runningProcesses.delete(key)
     terminated.push(key)
   }
   return terminated
@@ -311,7 +336,7 @@ export class SubAgentAdapter {
     }
 
     const startedAt = Date.now()
-    const key = processKey(input.task_id, input.agent_name)
+    const key = processKey(input.task_id, input.agent_name, input.invoke_key)
     const logMeta = {
       task_id: input.task_id,
       agent_name: input.agent_name,

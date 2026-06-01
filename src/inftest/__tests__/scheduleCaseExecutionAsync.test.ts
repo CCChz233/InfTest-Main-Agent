@@ -9,6 +9,7 @@ import {
   bootstrapReportGenerationSessionFromDisk,
   ensureReportGenerationSession,
   hasExecutionCaseResultOnDisk,
+  hasIncompleteCaseExecutionQueue,
   hasPublishedTestCasesOnDisk,
   inferCaseExecutionTaskOperation,
   scheduleCaseExecutionAsync,
@@ -16,6 +17,7 @@ import {
   waitUntilExecutionPaused,
   waitUntilPaused,
 } from '../server/taskExecutionService.js'
+import { initCaseExecutionQueue } from '../server/caseExecutionQueue.js'
 
 afterEach(() => {
   TaskSessionManager.clearAll()
@@ -224,4 +226,47 @@ test('scheduleCaseExecutionAsync marks RESTART for completed session', () => {
   const result = scheduleCaseExecutionAsync(taskId)
   expect(result.httpStatus).toBe(200)
   expect(result.data.task_operation).toBe('RESTART')
+})
+
+test('bootstrapCaseExecutionSessionFromDisk resumes EXECUTING when queue is incomplete', async () => {
+  const taskId = 'cold-queue-resume-task'
+  const workspace = join(getDefaultInfTestWorkspaceRoot(), taskId)
+  await mkdir(join(workspace, 'case_generation'), { recursive: true })
+  await mkdir(join(workspace, 'device_scheduling'), { recursive: true })
+  await writeFile(
+    join(workspace, 'case_generation', 'test_cases.json'),
+    `${JSON.stringify(
+      {
+        plan_id: 'plan-1',
+        exec_id: taskId,
+        cases: [
+          {
+            case_id: 'case-1',
+            title: 'Case 1',
+            conditions: '',
+            steps: [{ step_id: '1', action: 'a', expected: 'b' }],
+          },
+          {
+            case_id: 'case-2',
+            title: 'Case 2',
+            conditions: '',
+            steps: [{ step_id: '1', action: 'c', expected: 'd' }],
+          },
+        ],
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  )
+  await writeFile(
+    join(workspace, 'device_scheduling', 'device_case_bind.json'),
+    `${JSON.stringify({ device_case: { 'dev-1::case-1': { case_id: 'case-1' } } })}\n`,
+    'utf8',
+  )
+  initCaseExecutionQueue(workspace, taskId, ['case-1', 'case-2'])
+
+  expect(hasIncompleteCaseExecutionQueue(taskId)).toBe(true)
+  const session = bootstrapCaseExecutionSessionFromDisk(taskId)
+  expect(session?.current_stage).toBe('EXECUTING')
 })

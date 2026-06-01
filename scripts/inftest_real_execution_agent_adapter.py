@@ -324,6 +324,7 @@ def build_command(
     device_case_bind: Path,
     workspace: Path,
     agent_cwd: Path,
+    case_result_path: Path,
     user_payload: str = "",
 ) -> list[str]:
     explicit = os.environ.get("INFTEST_EXECUTION_AGENT_COMMAND", "").strip()
@@ -348,7 +349,7 @@ def build_command(
             "--case",
             str(case_file),
             "--json",
-            str(workspace / "execution" / "results" / "case_result.json"),
+            str(case_result_path),
         ]
         if user_payload:
             cmd.extend(["--user-payload", user_payload])
@@ -387,6 +388,7 @@ def main() -> int:
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--output-json", required=True)
     parser.add_argument("--user-payload", default="")
+    parser.add_argument("--case-result-path", default="")
     args = parser.parse_args()
 
     started = time.time()
@@ -396,6 +398,12 @@ def main() -> int:
     results_dir = workspace / "execution" / "results"
     logs_dir.mkdir(parents=True, exist_ok=True)
     results_dir.mkdir(parents=True, exist_ok=True)
+    case_result_path = (
+        Path(args.case_result_path).resolve()
+        if args.case_result_path.strip()
+        else results_dir / "case_result.json"
+    )
+    case_result_path.parent.mkdir(parents=True, exist_ok=True)
 
     device_case_bind = workspace / "device_scheduling" / "device_case_bind.json"
     if not device_case_bind.exists():
@@ -437,7 +445,6 @@ def main() -> int:
         invocation_path = logs_dir / "real_execution_agent_invocation.json"
         stdout_path = logs_dir / "real_execution_agent.stdout.log"
         stderr_path = logs_dir / "real_execution_agent.stderr.log"
-        case_result_path = results_dir / "case_result.json"
         summary_path = results_dir / "summary.json"
         try:
             write_json(case_result_path, build_mock_case_result(args.task_id, device_case_bind))
@@ -537,6 +544,7 @@ def main() -> int:
         device_case_bind,
         workspace,
         agent_cwd,
+        case_result_path,
         user_payload=args.user_payload.strip() or load_user_instruction_text(workspace),
     )
     invocation_path = logs_dir / "real_execution_agent_invocation.json"
@@ -623,7 +631,6 @@ def main() -> int:
         )
         return 1
 
-    case_result_path = results_dir / "case_result.json"
     if case_result_source.resolve() != case_result_path.resolve():
         shutil.copyfile(case_result_source, case_result_path)
     summary_path = results_dir / "summary.json"

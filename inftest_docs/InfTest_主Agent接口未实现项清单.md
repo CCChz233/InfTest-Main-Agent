@@ -253,13 +253,21 @@ POST /api/task-report-generate
 
 | 项 | 状态 | 说明 |
 |----|------|------|
-| 触发 COORDINATE + EXECUTING | ✅ | 2026-05-29 修复 |
+| 触发 COORDINATE + EXECUTING | ✅ | case-publish 自动清旧 bind 并重跑 COORDINATE；服务重启续跑仍跳过 COORDINATE |
+| 多条 `cases[]` 串行执行 | ✅ | case-publish 初始化 `execution/case_queue.json`，EXECUTING 逐条 invoke 后合并 `case_result.json` |
+| 多设备并行执行（可选） | ✅ | env 设 `INFTEST_CASE_QUEUE_MODE=device_parallel` 并 `systemctl restart` 后，**仅发 case-publish** 即可；默认 `serial` |
+| case-publish 自动化联调 | ✅ | 无需手删 `device_scheduling/*`；publish 前 `clearDeviceSchedulingArtifacts`，队列 mode 随 env 重建 |
+| 队列失败策略 | ✅ | 默认 **失败继续**（`INFTEST_CASE_QUEUE_FAIL_FAST` 未设或为 0）；设 `=1` 时一条失败即停 |
+| 逐条执行进度上报 | ✅ | 每条用例：`RUNNING`（执行中，无中间产物）→ `SUCCESS`/`FAILED` + **该条** `case_result`；**不**在队列结束时合并上报全部 cases |
+| proxy 401/502 与平台不可见 | ⚠️ | 主 Agent 已发送上报；proxy→后端若缺 `Authorization Bearer Token` 会 401，需在代理/后端配置鉴权，与队列逻辑无关 |
 | 无会话仅 case-publish（磁盘已有 test_cases） | ✅ | 冷启动 PAUSED@DATA_GEN 后从 COORDINATE 执行 |
+| 队列未完成时服务重启续跑 | ✅ | 磁盘队列 + `device_case_bind` 存在时从 EXECUTING 续跑；`running` 重置为 `pending` 并重新填充 `device_id` |
+| 并行执行 TERMINATE | ✅ | 终止任务时 kill 全部 `taskId:test_executor:*` 子进程 |
 | 执行完成后 PAUSED 等报告 | ✅ | `stop_after_stage: EXECUTING` |
 | 重启语义 | ✅ | 服务重启后重发 case-publish 即可（需 test_cases 在盘） |
 | 生产部署 | ⚠️ | 需 `systemctl restart inftest-main-agent` |
 
-**相关代码：** `casePublishArtifacts.ts`、`handleCasePublish`、`taskExecutionService.ts`
+**相关代码：** `casePublishArtifacts.ts`、`caseExecutionQueue.ts`、`caseExecutionReporter.ts`、`ExecutionSkill.ts`、`handleCasePublish`、`taskExecutionService.ts`
 
 ---
 

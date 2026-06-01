@@ -25,6 +25,15 @@ import {
 } from '../TaskSessionManager.js'
 import { registerInfTestSessionManager } from '../taskSessionRegistry.js'
 import { readExecutableCasesFromTestCases } from './casePublishArtifacts.js'
+import {
+  caseExecutionCoordinateDone,
+  enrichQueueWithDeviceIds,
+  hasIncompleteCaseQueue,
+  loadCaseExecutionQueue,
+  loadFullDeviceCaseBind,
+  resetRunningCasesToPending,
+  saveCaseExecutionQueue,
+} from './caseExecutionQueue.js'
 import { resolveExecutionTimeoutSeconds } from './planContextArtifacts.js'
 import { WorkspaceManager } from '../adapters/WorkspaceManager.js'
 import {
@@ -398,6 +407,33 @@ export function hasPublishedTestCasesOnDisk(taskId: string): boolean {
   }
 }
 
+export function hasIncompleteCaseExecutionQueue(taskId: string): boolean {
+  const workspace = workspaceManager.getTaskWorkspace(taskId)
+  const queue = loadCaseExecutionQueue(workspace)
+  return queue !== null && hasIncompleteCaseQueue(queue)
+}
+
+/** Service restart resume: skip COORDINATE when bind exists. case-publish clears bind first. */
+export function resolveCaseExecutionStartStage(taskId: string): InfTestStage {
+  if (!hasIncompleteCaseExecutionQueue(taskId)) {
+    return 'COORDINATE'
+  }
+  const workspace = workspaceManager.getTaskWorkspace(taskId)
+  if (!caseExecutionCoordinateDone(workspace)) {
+    return 'COORDINATE'
+  }
+  const queue = loadCaseExecutionQueue(workspace)
+  if (queue) {
+    let resetQueue = resetRunningCasesToPending(queue)
+    const fullBind = loadFullDeviceCaseBind(workspace)
+    if (fullBind) {
+      resetQueue = enrichQueueWithDeviceIds(resetQueue, fullBind)
+    }
+    saveCaseExecutionQueue(workspace, resetQueue)
+  }
+  return 'EXECUTING'
+}
+
 /**
  * After service restart or proxy-only case-publish: create a PAUSED session at DATA_GEN
  * so execution can resume from COORDINATE without re-running case generation.
@@ -407,14 +443,22 @@ export function bootstrapCaseExecutionSessionFromDisk(
 ): TaskSession | null {
   if (!hasPublishedTestCasesOnDisk(taskId)) return null
 
+  const workspace = workspaceManager.getTaskWorkspace(taskId)
+  const resumeExecuting =
+    hasIncompleteCaseExecutionQueue(taskId) &&
+    caseExecutionCoordinateDone(workspace)
+  const resumeStage: InfTestStage = resumeExecuting ? 'EXECUTING' : 'DATA_GEN'
+  const blockingReason = resumeExecuting
+    ? 'Queued case execution in progress; ready to resume EXECUTING after restart'
+    : 'User-confirmed cases on disk; ready to run COORDINATE after case-publish'
+
   taskSessionManager.start(taskId, 'stateful')
   const testCasesPath = publishedTestCasesPath(taskId)
   const patched = taskSessionManager.patch(taskId, {
     status: 'PAUSED',
-    current_stage: 'DATA_GEN',
-    previous_stage: 'DATA_GEN',
-    blocking_reason:
-      'User-confirmed cases on disk; ready to run COORDINATE after case-publish',
+    current_stage: resumeStage,
+    previous_stage: resumeStage,
+    blocking_reason: blockingReason,
     artifacts: {
       test_cases: testCasesPath,
     },
@@ -942,7 +986,7 @@ export function scheduleCaseExecutionAsync(
       task_id: taskId,
       timeout_seconds: readAvailableTimeoutSeconds(taskId),
       session_manager: taskSessionManager,
-      start_from_stage: 'COORDINATE',
+      start_from_stage: resolveCaseExecutionStartStage(taskId),
       stop_after_stage: 'EXECUTING',
     })
     applyStatefulRunnerResult(taskSessionManager, taskId, result)

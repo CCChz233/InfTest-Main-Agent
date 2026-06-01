@@ -1,3 +1,4 @@
+import { readFileSync, existsSync } from 'fs'
 import { access, copyFile, readFile } from 'fs/promises'
 import { join } from 'path'
 import {
@@ -6,6 +7,8 @@ import {
 } from '../adapters/SubAgentAdapter.js'
 import { getInfTestConfig } from '../config/loadInfTestConfig.js'
 import { WorkspaceManager } from '../adapters/WorkspaceManager.js'
+import { logEvent } from '../observability/logger.js'
+import { readCaseQueueMode } from '../server/caseExecutionQueue.js'
 import { readExecutableCasesFromTestCases } from '../server/casePublishArtifacts.js'
 import {
   buildDeviceSchedulerExtraArgs,
@@ -182,6 +185,29 @@ export class DeviceCoordinateSkill implements InfTestSkill {
         device_bindings: canonicalBindingsPath,
         ...(scheduleInfoPath ? { schedule_info: scheduleInfoPath } : {}),
       })
+      const scheduleInfoFile = join(input.workspace, 'device_scheduling', 'schedule_info.json')
+      if (existsSync(scheduleInfoFile)) {
+        try {
+          const scheduleInfo = JSON.parse(readFileSync(scheduleInfoFile, 'utf8')) as {
+            devices?: Array<{ device_id?: string }>
+            case_count?: number
+          }
+          const deviceIds = new Set(
+            (scheduleInfo.devices ?? [])
+              .map(row => row.device_id?.trim())
+              .filter((id): id is string => Boolean(id)),
+          )
+          logEvent('info', 'coordinate.schedule.complete', {
+            task_id: input.task_id,
+            device_count: deviceIds.size,
+            case_count: scheduleInfo.case_count ?? 0,
+            distinct_device_ids: [...deviceIds],
+            queue_mode: readCaseQueueMode(),
+          })
+        } catch {
+          /* schedule_info parse optional */
+        }
+      }
       return {
         status: 'SUCCESS',
         artifacts: {

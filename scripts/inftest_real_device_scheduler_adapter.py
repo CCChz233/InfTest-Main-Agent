@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Wrap ``device_agent`` (discover + bind) and emit InfTest sub-agent artifacts."""
+"""Wrap device scheduling and emit InfTest sub-agent artifacts.
+
+Device list is read from ``device_agent/devices.json`` (or overrides) and bound
+locally. The legacy ``device_agent bind`` CLI is no longer invoked.
+"""
 
 from __future__ import annotations
 
@@ -192,6 +196,183 @@ def resolve_devices_arg(workspace: Path) -> str | None:
     if devices_file.is_file():
         return f"@{devices_file}"
     return None
+
+
+def devices_json_path(agent_cwd: Path) -> Path:
+    explicit = os.environ.get("INFTEST_DEVICE_AGENT_DEVICES_FILE", "").strip()
+    if explicit:
+        return Path(explicit).resolve()
+    return agent_cwd / "device_agent" / "devices.json"
+
+
+def normalize_device_entry(item: Any) -> dict[str, Any] | None:
+    if isinstance(item, str) and item.strip():
+        device_id = item.strip()
+        return {
+            "device_id": device_id,
+            "device_name": device_id,
+            "device_type": os.environ.get("INFTEST_DEVICE_TYPE", "adb"),
+        }
+    if isinstance(item, dict):
+        device_id = str(item.get("device_id") or item.get("id") or "").strip()
+        if not device_id:
+            return None
+        return {
+            "device_id": device_id,
+            "device_name": str(item.get("device_name") or device_id),
+            "device_type": str(
+                item.get("device_type")
+                or item.get("platform")
+                or os.environ.get("INFTEST_DEVICE_TYPE", "adb")
+            ),
+        }
+    return None
+
+
+def parse_devices_payload(payload: Any) -> list[dict[str, Any]]:
+    raw: Any
+    if isinstance(payload, list):
+        raw = payload
+    elif isinstance(payload, dict):
+        raw = payload.get("devices")
+        if not isinstance(raw, list):
+            raise RuntimeError("devices payload must contain a non-empty devices array")
+    else:
+        raise RuntimeError("devices payload must be a JSON object or array")
+
+    devices: list[dict[str, Any]] = []
+    for item in raw:
+        normalized = normalize_device_entry(item)
+        if normalized:
+            devices.append(normalized)
+    if not devices:
+        raise RuntimeError("devices payload contains no usable device entries")
+    return devices
+
+
+def load_devices_from_arg(devices_arg: str) -> list[dict[str, Any]]:
+    value = devices_arg.strip()
+    if not value:
+        raise RuntimeError("devices arg is empty")
+    if value.startswith("@"):
+        path = Path(value[1:]).resolve()
+        if not path.is_file():
+            raise RuntimeError(f"devices file not found: {path}")
+        return parse_devices_payload(read_json(path))
+    return parse_devices_payload(json.loads(value))
+
+
+def load_devices_from_agent_json(agent_cwd: Path) -> list[dict[str, Any]]:
+    path = devices_json_path(agent_cwd)
+    if not path.is_file():
+        raise RuntimeError(
+            f"devices file not found: {path} "
+            "(set INFTEST_DEVICE_AGENT_DEVICES_FILE or maintain device_agent/devices.json)"
+        )
+    return parse_devices_payload(read_json(path))
+
+
+def extract_devices_from_search_payload(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    response = payload.get("response")
+    if not isinstance(response, dict):
+        response = payload
+    data = response.get("data")
+    if isinstance(data, dict) and isinstance(data.get("devices"), list):
+        return parse_devices_payload({"devices": data["devices"]})
+    if isinstance(response.get("devices"), list):
+        return parse_devices_payload({"devices": response["devices"]})
+    raise RuntimeError("device search response missing devices array")
+
+
+def search_devices_via_agent(agent_cwd: Path, python_bin: str) -> list[dict[str, Any]]:
+    code, stdout, stderr, payload = run_device_agent(
+        agent_cwd=agent_cwd,
+        python_bin=python_bin,
+        subcommand="search",
+        extra=[],
+    )
+    if code != 0 or not isinstance(payload, dict) or not payload.get("success"):
+        message = ""
+        if isinstance(payload, dict):
+            message = str(payload.get("error") or "")
+        if not message:
+            message = stderr.strip() or stdout.strip() or "device search failed"
+        raise RuntimeError(message)
+    return extract_devices_from_search_payload(payload)
+
+
+def resolve_scheduler_devices(
+    *,
+    agent_cwd: Path,
+    workspace: Path,
+    devices_arg: str | None,
+    max_parallel: int,
+    python_bin: str = "python3",
+) -> list[dict[str, Any]]:
+    devices: list[dict[str, Any]] = []
+    errors: list[str] = []
+
+    if env_bool("INFTEST_DEVICE_AGENT_SEARCH"):
+        try:
+            devices = search_devices_via_agent(agent_cwd, python_bin)
+        except Exception as error:
+            errors.append(f"device_agent search: {error}")
+
+    devices_json = devices_json_path(agent_cwd)
+    if not devices and devices_json.is_file():
+        try:
+            devices = load_devices_from_agent_json(agent_cwd)
+        except Exception as error:
+            errors.append(f"agent devices.json: {error}")
+
+    if not devices and devices_arg:
+        try:
+            devices = load_devices_from_arg(devices_arg)
+        except Exception as error:
+            errors.append(f"devices_arg: {error}")
+
+    device_id = os.environ.get("INFTEST_DEVICE_ID", "").strip()
+    if not devices and device_id:
+        normalized = normalize_device_entry(device_id)
+        if normalized:
+            devices = [normalized]
+
+    if not devices:
+        detail = "; ".join(errors) if errors else "no device source configured"
+        raise RuntimeError(f"no devices available for scheduling ({detail})")
+
+    return devices[:max_parallel]
+
+
+def bind_devices_locally(
+    *,
+    task_id: str,
+    case_count: int,
+    devices: list[dict[str, Any]],
+) -> dict[str, Any]:
+    if case_count <= 0:
+        raise RuntimeError("case_count must be positive")
+    if not devices:
+        raise RuntimeError("no devices to bind")
+
+    case_bindings: list[dict[str, Any]] = []
+    for index in range(1, case_count + 1):
+        device = devices[(index - 1) % len(devices)]
+        case_bindings.append(
+            {
+                "case_index": index,
+                "device_id": device["device_id"],
+                "device_name": device.get("device_name") or device["device_id"],
+                "device_type": device.get("device_type") or "adb",
+            }
+        )
+
+    return {
+        "task_id": task_id,
+        "source": "device_agent/devices.json",
+        "devices": devices,
+        "case_bindings": case_bindings,
+    }
 
 
 def build_device_agent_argv(
@@ -436,6 +617,7 @@ def main() -> int:
         )
 
     python_bin = os.environ.get("INFTEST_DEVICE_AGENT_PYTHON", "python3")
+    _ = python_bin  # reserved for optional device_agent search integration
     cases = load_executable_cases(workspace)
     if not cases:
         return fail_output(
@@ -448,21 +630,19 @@ def main() -> int:
 
     max_parallel = max_parallel_devices(workspace, args.max_schedule_device_num)
     devices_arg = resolve_devices_arg(workspace)
-    discovered: list[dict[str, Any]] | None = None
 
     try:
-        if not devices_arg and env_bool("INFTEST_DEVICE_AGENT_DISCOVER", "true"):
-            discovered = discover_devices(agent_cwd, python_bin, max_parallel)
-            if discovered:
-                discovered = discovered[:max_parallel]
-
-        bind = bind_devices(
+        devices = resolve_scheduler_devices(
             agent_cwd=agent_cwd,
+            workspace=workspace,
+            devices_arg=devices_arg,
+            max_parallel=max_parallel,
             python_bin=python_bin,
+        )
+        bind = bind_devices_locally(
             task_id=args.task_id,
             case_count=len(cases),
-            devices=discovered,
-            devices_arg=devices_arg,
+            devices=devices,
         )
     except Exception as error:
         return fail_output(
@@ -486,10 +666,10 @@ def main() -> int:
     write_json(
         schedule_info_path,
         {
-            "source": "real_device_agent",
+            "source": "device_agent_devices_json",
             "task_id": args.task_id,
             "device_task_bind": bind,
-            "discovered_devices": discovered,
+            "devices": devices,
             "case_count": len(cases),
         },
     )

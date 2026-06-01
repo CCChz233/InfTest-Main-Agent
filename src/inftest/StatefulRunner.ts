@@ -9,6 +9,7 @@ import { logEvent } from './observability/logger.js'
 import { reportPlanFinalStatusWithUpload } from './planFinalReporter.js'
 import { TaskSessionManager } from './TaskSessionManager.js'
 import { resolveExecutionTimeoutSeconds } from './server/planContextArtifacts.js'
+import { loadCaseExecutionQueue } from './server/caseExecutionQueue.js'
 import type { InfTestStage, TaskStatus } from './schemas/task.js'
 import type { ProxyAgentStatus } from './schemas/update.js'
 import {
@@ -320,7 +321,11 @@ export async function runInfTestStatefulRunner(
 
       const startedAt = Date.now()
       const stage = skill.stage
-      await reportAgentStatus({ stage, status: 'RUNNING', startedAtMs: startedAt })
+      const isQueuedExecution =
+        stage === 'EXECUTING' && loadCaseExecutionQueue(workspace) !== null
+      if (!isQueuedExecution) {
+        await reportAgentStatus({ stage, status: 'RUNNING', startedAtMs: startedAt })
+      }
       let result: SkillResult
       try {
         result = await skill.run({
@@ -370,25 +375,29 @@ export async function runInfTestStatefulRunner(
       })
 
       if (result.status === 'FAILED') {
-        await reportAgentStatus({
-          stage,
-          status: 'FAILED',
-          startedAtMs: startedAt,
-          endedAtMs: startedAt + durationMs,
-          result,
-          errorMessage: resultErrorMessage(result),
-        })
+        if (!isQueuedExecution) {
+          await reportAgentStatus({
+            stage,
+            status: 'FAILED',
+            startedAtMs: startedAt,
+            endedAtMs: startedAt + durationMs,
+            result,
+            errorMessage: resultErrorMessage(result),
+          })
+        }
         await hooks.onSkillError(session, skill, result.error ?? result)
         return fail(resultErrorMessage(result))
       }
 
-      await reportAgentStatus({
-        stage,
-        status: 'SUCCESS',
-        startedAtMs: startedAt,
-        endedAtMs: startedAt + durationMs,
-        result,
-      })
+      if (!isQueuedExecution) {
+        await reportAgentStatus({
+          stage,
+          status: 'SUCCESS',
+          startedAtMs: startedAt,
+          endedAtMs: startedAt + durationMs,
+          result,
+        })
+      }
 
       if (stopAfterStage && stage === stopAfterStage) {
         return finishPartial(stage)

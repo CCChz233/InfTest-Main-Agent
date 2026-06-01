@@ -16,6 +16,11 @@ import {
   writeDocFormatTestCases,
 } from './casePublishArtifacts.js'
 import {
+  clearDeviceSchedulingArtifacts,
+  initCaseExecutionQueue,
+  readCaseQueueMode,
+} from './caseExecutionQueue.js'
+import {
   enrichTaskReportBodyFromWorkspace,
   parseTaskReportGenerateRequest,
   persistTaskReportGenerateArtifacts,
@@ -636,6 +641,13 @@ async function handleCasePublish(
     const planDetail = parsePlanDetailFromBody(body)
     if (planDetail) persistPlanDetail(workspace, planDetail)
     await persistTaskDetailForPlanPublish(execId, body)
+    clearDeviceSchedulingArtifacts(workspace)
+    initCaseExecutionQueue(
+      workspace,
+      execId,
+      parsedCases.cases.map(entry => entry.manual.case_id),
+      readCaseQueueMode(),
+    )
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error)
     return fail(500, 500, `failed to persist case-publish artifacts: ${message}`)
