@@ -1,5 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'fs'
 import { join } from 'path'
+import {
+  EXECUTOR_SPAN_NAME,
+  runInfTestSpan,
+  type InfTestTaskTraceHandle,
+} from '../langfuse/index.js'
+import {
+  loadCaseTracingLabelsIndex,
+  readExecutableCasesFromTestCases,
+} from './casePublishArtifacts.js'
 
 export type CaseQueueItemStatus = 'pending' | 'running' | 'done' | 'failed'
 
@@ -9,8 +18,18 @@ export type CaseQueueItem = {
   case_id: string
   order: number
   status: CaseQueueItemStatus
+  case_code?: string
+  case_name?: string
   device_id?: string
 }
+
+export type CaseQueueInitEntry =
+  | string
+  | {
+      case_id: string
+      case_code?: string
+      case_name?: string
+    }
 
 export type CaseExecutionQueue = {
   exec_id: string
@@ -134,25 +153,122 @@ export function enrichQueueWithDeviceIds(
   }
 }
 
+function resolveInitQueueItem(
+  entry: CaseQueueInitEntry,
+  order: number,
+  labelIndex: Map<string, { case_code: string; case_name: string }>,
+): CaseQueueItem {
+  if (typeof entry === 'string') {
+    const labels = labelIndex.get(entry)
+    return {
+      case_id: entry,
+      order,
+      status: 'pending',
+      ...(labels
+        ? { case_code: labels.case_code, case_name: labels.case_name }
+        : {}),
+    }
+  }
+  const labels = labelIndex.get(entry.case_id)
+  return {
+    case_id: entry.case_id,
+    order,
+    status: 'pending',
+    case_code: entry.case_code ?? labels?.case_code,
+    case_name: entry.case_name ?? labels?.case_name,
+  }
+}
+
+/** Fills missing case_code / case_name on queue items from workspace artifacts. */
+export function enrichQueueWithCaseLabels(
+  workspace: string,
+  queue: CaseExecutionQueue,
+): CaseExecutionQueue {
+  const labelIndex = loadCaseTracingLabelsIndex(workspace)
+  if (labelIndex.size === 0) return queue
+  let changed = false
+  const items = queue.items.map(item => {
+    const labels = labelIndex.get(item.case_id)
+    if (!labels) return item
+    const caseCode = item.case_code ?? labels.case_code
+    const caseName = item.case_name ?? labels.case_name
+    if (caseCode === item.case_code && caseName === item.case_name) return item
+    changed = true
+    return {
+      ...item,
+      case_code: caseCode,
+      case_name: caseName,
+    }
+  })
+  if (!changed) return queue
+  return { ...queue, items, updated_at: nowIso() }
+}
+
 export function initCaseExecutionQueue(
   workspace: string,
   execId: string,
-  caseIds: string[],
+  entries: CaseQueueInitEntry[],
   mode: CaseQueueMode = readCaseQueueMode(),
 ): CaseExecutionQueue {
+  const labelIndex = loadCaseTracingLabelsIndex(workspace)
   const queue: CaseExecutionQueue = {
     exec_id: execId,
     mode,
-    items: caseIds.map((caseId, order) => ({
-      case_id: caseId,
-      order,
-      status: 'pending',
-    })),
+    items: entries.map((entry, order) =>
+      resolveInitQueueItem(entry, order, labelIndex),
+    ),
     cursor: 0,
     updated_at: nowIso(),
   }
   saveCaseExecutionQueue(workspace, queue)
   return queue
+}
+
+/**
+ * Ensures a case queue exists when test_cases.json has runnable cases.
+ * Does not overwrite an existing queue (preserves case-publish progress and labels).
+ */
+export function ensureCaseExecutionQueueFromWorkspace(
+  workspace: string,
+  execId: string,
+): CaseExecutionQueue | null {
+  const existing = loadCaseExecutionQueue(workspace)
+  if (existing) return existing
+
+  const testCasesPath = join(workspace, 'case_generation', 'test_cases.json')
+  if (!existsSync(testCasesPath)) return null
+
+  let payload: unknown
+  try {
+    payload = JSON.parse(readFileSync(testCasesPath, 'utf8'))
+  } catch {
+    return null
+  }
+
+  const manuals = readExecutableCasesFromTestCases(payload)
+  if (manuals.length === 0) return null
+
+  const entries: CaseQueueInitEntry[] = manuals.map(manual => ({
+    case_id: manual.case_id,
+    case_name: manual.case_name,
+  }))
+
+  return initCaseExecutionQueue(workspace, execId, entries)
+}
+
+/** Maps a queue row to Langfuse per-case tracing fields (non-empty strings). */
+export function caseTracingItemFromQueueItem(item: CaseQueueItem): {
+  case_id: string
+  case_code: string
+  case_name: string
+  device_id?: string
+} {
+  return {
+    case_id: item.case_id,
+    case_code: item.case_code ?? item.case_id,
+    case_name: item.case_name ?? item.case_id,
+    ...(item.device_id ? { device_id: item.device_id } : {}),
+  }
 }
 
 export function loadCaseExecutionQueue(
@@ -186,10 +302,16 @@ export function loadCaseExecutionQueue(
       }
       const deviceId =
         typeof row.device_id === 'string' ? row.device_id.trim() : undefined
+      const caseCode =
+        typeof row.case_code === 'string' ? row.case_code.trim() : undefined
+      const caseName =
+        typeof row.case_name === 'string' ? row.case_name.trim() : undefined
       items.push({
         case_id: caseId,
         order,
         status,
+        ...(caseCode ? { case_code: caseCode } : {}),
+        ...(caseName ? { case_name: caseName } : {}),
         ...(deviceId ? { device_id: deviceId } : {}),
       })
     }
@@ -361,4 +483,71 @@ export function caseExecutionCoordinateDone(workspace: string): boolean {
     existsSync(deviceCaseBindFullPath(workspace)) ||
     existsSync(deviceCaseBindPath(workspace))
   )
+}
+
+export type CaseTracingItem = {
+  case_id: string
+  case_code?: string
+  case_name?: string
+  device_id?: string
+}
+
+/** Per-case Executor span (AGENT_CONTEXT §12). */
+export async function runCaseWithTracing<T>(
+  traceHandle: InfTestTaskTraceHandle | null,
+  item: CaseTracingItem,
+  handler: () => Promise<T>,
+): Promise<T> {
+  const caseCode = item.case_code ?? item.case_id
+  const caseName = item.case_name ?? item.case_id
+  return runInfTestSpan(
+    traceHandle,
+    {
+      name: EXECUTOR_SPAN_NAME,
+      module: 'Executor',
+      input: {
+        case_id: item.case_id,
+        case_code: caseCode,
+        case_name: caseName,
+        device_id: item.device_id,
+      },
+      extraMetadata: {
+        case_id: item.case_id,
+        log_scope: 'case',
+        case_code: caseCode,
+        case_name: caseName,
+        ...(item.device_id ? { device_id: item.device_id } : {}),
+      },
+    },
+    async span => {
+      span.update({
+        statusMessage: `执行用例 ${caseCode}`,
+      })
+      return handler()
+    },
+  )
+}
+
+type CaseExecutionQueueItem = {
+  case_id: string
+  case_code?: string
+  case_name?: string
+  status: CaseQueueItemStatus
+}
+
+/** In-memory queue helper for per-case Langfuse tracing tests. */
+export class CaseExecutionQueueTracer {
+  constructor(private readonly items: CaseExecutionQueueItem[]) {}
+
+  list(): CaseExecutionQueueItem[] {
+    return this.items
+  }
+
+  async runCaseWithTracing<T>(
+    traceHandle: InfTestTaskTraceHandle | null,
+    item: CaseExecutionQueueItem,
+    handler: () => Promise<T>,
+  ): Promise<T> {
+    return runCaseWithTracing(traceHandle, item, handler)
+  }
 }

@@ -64,8 +64,8 @@ export type ProxyEnumFormat = 'string' | 'int'
 
 export function getProxyEnumFormat(): ProxyEnumFormat {
   const raw = process.env.INFTEST_PROXY_STATUS_ENUM_FORMAT?.trim().toLowerCase()
-  if (raw === 'string' || raw === 'name') return 'string'
-  return 'int'
+  if (raw === 'int' || raw === 'number' || raw === 'numeric') return 'int'
+  return 'string'
 }
 
 function formatEnum(
@@ -108,12 +108,13 @@ function resolveProxyStatus(update: TaskUpdate): ProxyAgentStatus {
 
 /**
  * Strict outbound JSON for POST /api/proxy-update-task-status (UpdateTaskStatusRequest).
- * Proxy unmarshals agent_name and agent_status as int; all eight fields are always sent.
+ * Default: Proto enum name strings (CASE_GENERATION_AGENT, RUNNING, …).
+ * Legacy: INFTEST_PROXY_STATUS_ENUM_FORMAT=int for numeric values.
  */
 export type UpdateTaskStatusPayload = {
   task_id: string
-  agent_name: number
-  agent_status: number
+  agent_name: string | number
+  agent_status: string | number
   total_tokens: number
   output_json: string
   step_log: string
@@ -142,9 +143,9 @@ export function buildUpdateTaskStatusPayload(
   const proxyStatus = resolveProxyStatus(update)
   const agentEnum = formatEnum(AGENT_NAME_MAP[agentInternal], format)
   const statusEnum = formatEnum(PROXY_AGENT_STATUS_MAP[proxyStatus], format)
-  if (typeof agentEnum !== 'number' || typeof statusEnum !== 'number') {
+  if (agentEnum === undefined || statusEnum === undefined) {
     throw new Error(
-      'Proxy UpdateTaskStatusRequest requires numeric agent_name and agent_status (set INFTEST_PROXY_STATUS_ENUM_FORMAT=int)',
+      'Proxy UpdateTaskStatusRequest requires agent_name and agent_status mapping',
     )
   }
 

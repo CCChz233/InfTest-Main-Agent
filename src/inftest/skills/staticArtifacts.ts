@@ -34,9 +34,16 @@ export function buildManualCases(taskId: string): ManualCase[] {
   ]
 }
 
-export function buildPlanDag(taskId: string): PlanDag {
+export function buildPlanDag(
+  taskId: string,
+  options: { plan_id?: string; plan_name?: string } = {},
+): PlanDag {
+  const planId = options.plan_id?.trim() || taskId
+  const planName = options.plan_name?.trim() || planId
   return {
     task_id: taskId,
+    plan_id: planId,
+    plan_name: planName,
     version: 'stateful-runner-v1',
     nodes: [
       {

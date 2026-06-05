@@ -3,7 +3,7 @@
 > 更新日期：2026-05-25  
 > 快速索引见根目录 [README](../README.md#inftest-mvp-使用方式)
 
-> 服务器真实 Agent 联调请优先看：[InfTest 服务器部署联调手册](./InfTest_服务器部署联调手册.md)
+> 服务器真实 Agent 联调请优先看：[InfTest 快速上手](./InfTest_快速上手.md) · [服务器部署流程](./InfTest_服务器部署流程与注意事项.md)
 
 
 ## 0. 文件配置（模型 API）
@@ -234,7 +234,7 @@ make server
 bun test src/inftest/__tests__/
 ```
 
-设计文档：`inftest_docs/CCB_InfTest主Agent改造计划.md`、`inftest_docs/CCB_InfTest_开发进度.md`
+设计文档：`inftest_docs/archive/CCB_InfTest主Agent改造计划.md`（历史）、`inftest_docs/InfTest_主Agent状态机SkillHook设计.md`（当前）
 
 
 ## 编排模式

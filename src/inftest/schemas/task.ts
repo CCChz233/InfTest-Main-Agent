@@ -34,6 +34,9 @@ export const InfTestTaskDetailSchema = z.strictObject({
   exec_id: z.string().min(1).optional(),
   task_id: z.string().min(1),
   task_target: z.string().min(1),
+  task_name: z.string().min(1).optional(),
+  plan_id: z.string().min(1).optional(),
+  plan_name: z.string().min(1).optional(),
   task_config: z.strictObject({
     enable_case_generation: z.boolean(),
     enable_device_manager: z.boolean(),

@@ -1,7 +1,7 @@
 # InfTest 主 Agent 接口未实现项清单
 
 > **对照文档：** [InfTest 接口文档智能体代理与主agent](./InfTest%20接口文档智能体代理与主agent.md)  
-> **更新日期：** 2026-05-29  
+> **更新日期：** 2026-06-01  
 > **代码基线：** `InfTest-Main-Agent` 主 Agent（stateful runner + plannerApiRealHandler）
 
 本文档与对照文档**逐节、逐字段**对齐，标注主 Agent 对每个接口/字段的实现状态：
@@ -142,8 +142,8 @@ POST /api/task-report-generate
 | 字段 | 文档名 | 状态 | 说明 |
 |------|--------|------|------|
 | 任务 ID | `task_id` | ✅ | |
-| 智能体 | `agent_name` | ⚠️ | 见下方 AgentName 表 |
-| 状态 | `task_status` | ⚠️ | 出站字段名为 **`agent_status`**（联调约定） |
+| 智能体 | `agent_name` | ✅ | 默认出站 **Proto 枚举名字符串**（如 `CASE_EXECUTION_AGENT`）；legacy 数字：`INFTEST_PROXY_STATUS_ENUM_FORMAT=int` |
+| 状态 | `task_status` | ✅ | 出站字段名为 **`agent_status`**，默认 **字符串**（如 `RUNNING`、`SUCCESS`、`CHECK`） |
 | Token | `total_tokens` | ✅ | |
 | 中间产物 | `output_json` | ⚠️ | 部分经 skill telemetry 上报，非全量 |
 | 执行日志 | `step_log` | ✅ | |
@@ -152,25 +152,31 @@ POST /api/task-report-generate
 
 #### TaskStatus 枚举（对照文档 L153–161）
 
-| 枚举 | 文档值 | 当前出站值 | 状态 |
-|------|--------|-----------|------|
-| `PENDING` | 0 | 0 | ✅ |
-| `CHECK`（待用户确认） | 1 | 1 | ✅ P0：`finishPartial(DATA_GEN)` 上报 CHECK |
-| `RUNNING` | 2 | 1 | ⚠️ 编号不一致（联调约定；P2 对齐文档 RUNNING=2） |
-| `SUCCESS` | 3 | 3 | ✅ |
-| `FAILED` | 4 | 2 | ⚠️ 编号不一致（联调约定） |
-| `PAUSED` | 5 | 4 | ⚠️ 编号不一致；**P0：`finishPartial(EXECUTING)` 已上报 PAUSED** |
-| `TERMINATED` | 6 | 5 | ⚠️ 编号不一致 |
+**默认出站格式：** 枚举 **名字符串**（`updateTaskStatusPayload.ts`，`INFTEST_PROXY_STATUS_ENUM_FORMAT` 默认 `string`）。
+
+| 枚举 | 文档值 | 默认出站字符串 | Legacy 数字 (`=int`) |
+|------|--------|----------------|----------------------|
+| `PENDING` | 0 | `PENDING` | 0 |
+| `CHECK` | 1 | `CHECK` | 1 |
+| `RUNNING` | 2 | `RUNNING` | 1 ⚠️ |
+| `SUCCESS` | 3 | `SUCCESS` | 3 |
+| `FAILED` | 4 | `FAILED` | 2 ⚠️ |
+| `PAUSED` | 5 | `PAUSED` | 4 ⚠️ |
+| `TERMINATED` | 6 | `TERMINATED` | 5 ⚠️ |
+
+> Proxy / 后端需同步支持字符串解析；仅主 Agent 改格式而 Proxy 仍认 int 会导致 400。
 
 #### AgentName 枚举（对照文档 L163–169）
 
-| 枚举 | 文档值 | 上报情况 |
-|------|--------|---------|
-| `CASE_GENERATION_AGENT` | 1 | ✅ DATA_GEN 阶段 |
-| `TEST_DATA_AGENT` | 2 | ❌ 流水线无独立阶段，从未上报 |
-| `DEVICE_SCHEDULING_AGENT` | 3 | ✅ COORDINATE 阶段 |
-| `CASE_EXECUTION_AGENT` | 4 | ✅ EXECUTING 阶段 |
-| `RESULT_ANALYSIS_AGENT` | 5 | ✅ REFLECTING 阶段 |
+**默认出站格式：** 枚举 **名字符串**。
+
+| 枚举 | 文档值 | 默认出站字符串 | Legacy 数字 |
+|------|--------|----------------|-------------|
+| `CASE_GENERATION_AGENT` | 1 | `CASE_GENERATION_AGENT` | 1 |
+| `TEST_DATA_AGENT` | 2 | — | — ❌ 从未上报 |
+| `DEVICE_SCHEDULING_AGENT` | 3 | `DEVICE_SCHEDULING_AGENT` | 3 |
+| `CASE_EXECUTION_AGENT` | 4 | `CASE_EXECUTION_AGENT` | 4 |
+| `RESULT_ANALYSIS_AGENT` | 5 | `RESULT_ANALYSIS_AGENT` | 5 |
 
 #### 其他缺口
 
@@ -476,31 +482,21 @@ POST /api/task-report-generate
 
 **P0 已实现：**
 
-| 场景 | 内部 session | 代理 `agent_status` | 代码位置 |
-|------|-------------|---------------------|---------|
-| DATA_GEN 完成，等 case-publish | `PAUSED` @ DATA_GEN | **CHECK (1)** | `StatefulRunner.finishPartial` + `mapPartialStopProxyStatus` |
-| EXECUTING 完成，等 task-report-generate | `PAUSED` @ EXECUTING | **PAUSED (4)** | 同上 + `ExecutionResultWatcher` |
-| 用户/system 暂停 | `PAUSED` | PAUSED | 现有 `task-manage` |
+| 场景 | 内部 session | 代理 `agent_status`（字符串） | Legacy 数字 |
+|------|-------------|------------------------------|-------------|
+| DATA_GEN 完成，等 case-publish | `PAUSED` @ DATA_GEN | **CHECK** | 1 |
+| EXECUTING 完成，等 task-report-generate | `PAUSED` @ EXECUTING | **PAUSED** | 4 |
+| 用户/system 暂停 | `PAUSED` | PAUSED | 4 |
 
-**关键模块：**
-
-- [`updateTaskStatusPayload.ts`](../src/inftest/adapters/updateTaskStatusPayload.ts)：`ProxyAgentStatus`、`proxy_status` 字段、`mapPartialStopProxyStatus()`
-- [`applyStatefulRunnerResult`](../src/inftest/TaskSessionManager.ts)：partial stop 不 `finish()` 为 SUCCESS
-- [`HookManager.ts`](../src/inftest/HookManager.ts)：移除重复 `reportStage` proxy 调用
-
-**P2 待做：** 枚举全量对齐文档（RUNNING=2 等）；`TEST_DATA_AGENT` 策略（独立阶段或文档声明合并）。
+**P2 待做：** Proxy/后端全链路确认字符串 enum；`TEST_DATA_AGENT` 策略；legacy 数字与文档编号完全对齐（RUNNING=2 等）。
 
 **验收：**
 
 ```bash
-# 单测
 bun test src/inftest/__tests__/updateTaskStatusPayload.test.ts
-bun test src/inftest/__tests__/applyStatefulRunnerResult.test.ts
 
-# 联调日志
-journalctl -u inftest-main-agent -f | grep -E 'report_task_update|stopped_after_stage'
-# plan-task-publish 后 agent_status=1 (CHECK)
-# case-publish 执行完成后 agent_status=4 (PAUSED)
+journalctl -u inftest-main-agent -f | grep report_task_update
+# 默认应见 agent_name:"CASE_EXECUTION_AGENT" agent_status:"RUNNING"
 ```
 
 ---

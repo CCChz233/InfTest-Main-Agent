@@ -36,6 +36,7 @@ import {
   persistTaskPublishContext,
   prdSourceFromBody,
 } from './planContextArtifacts.js'
+import { normalizePlanDetailFromSources } from './planDetailContent.js'
 import {
   applyTaskControl,
   ensureReportGenerationSession,
@@ -133,35 +134,15 @@ function normalizePlanDetailInfo(
   llmPlanDetail: Record<string, unknown> | null,
   body: Record<string, unknown>,
   planId: string,
+  options?: { prdContent?: string | null; planConfig?: ReturnType<typeof parsePlanConfigInfo> },
 ): PlanDetailInfo {
-  const source = llmPlanDetail ?? {}
-  const planName = stringField(body, 'plan_name') ?? planId
-  const strategies = Array.isArray(body.test_strategies)
-    ? body.test_strategies.filter(v => typeof v === 'string').map(v => String(v))
-    : []
-  const strategiesText = strategies.length > 0 ? strategies.join(', ') : 'FUNCTIONAL'
-  const projectName =
-    stringField(body, 'project_name') ?? stringField(body, 'project_id') ?? planName
-  const envUrl = stringField(body, 'test_env_url') ?? ''
-
-  return {
-    test_objectives: stringValue(
-      source.test_objectives,
-      `Validate core quality goals for ${planName}.`,
-    ),
-    test_scope: stringValue(
-      source.test_scope,
-      `Cover strategies: ${strategiesText}.`,
-    ),
-    test_target: stringValue(source.test_target, projectName),
-    test_environment: stringValue(source.test_environment, envUrl),
-    resources: stringValue(source.resources, 'To be assigned by execution policy.'),
-    schedule: stringValue(source.schedule, 'Planned by orchestration stages.'),
-    deliverables: stringValue(
-      source.deliverables,
-      'Plan detail, case tree, execution summary, and analysis report.',
-    ),
-  }
+  return normalizePlanDetailFromSources({
+    llmPlanDetail,
+    body,
+    planId,
+    prdContent: options?.prdContent,
+    planConfig: options?.planConfig ?? null,
+  })
 }
 
 function reportPlanDetailAsync(
@@ -321,6 +302,7 @@ async function handleGeneratePlan(
     plan_id: planId,
     plan_name: stringField(body, 'plan_name'),
     project_id: stringField(body, 'project_id'),
+    project_name: stringField(body, 'project_name'),
     test_env_url: stringField(body, 'test_env_url'),
     prd_file_key: stringField(body, 'prd_file_key'),
     prd_content: prdContent,
@@ -337,6 +319,7 @@ async function handleGeneratePlan(
     llmPlan?.plan_detail ?? null,
     body,
     planId,
+    { prdContent, planConfig },
   )
   const generatedTasks = llmPlan
     ? llmPlan.tasks.map((task, index) => ({
@@ -414,7 +397,10 @@ async function handleGeneratePlan(
             'utf8',
           )
         }
-        await workspaceManager.writeJson(workspace, 'plan.json', buildPlanDag(task.task_id))
+        await workspaceManager.writeJson(workspace, 'plan.json', buildPlanDag(task.task_id, {
+          plan_id: planId,
+          plan_name: stringField(body, 'plan_name') ?? planId,
+        }))
         await workspaceManager.writeJson(
           workspace,
           'case_generation/test_cases.json',
@@ -455,6 +441,9 @@ async function persistTaskDetailForPlanPublish(
     stringField(body, 'test_env_url') ||
     stringField(body, 'plan_name') ||
     taskId
+  const planId = stringField(body, 'plan_id') ?? taskId
+  const planName = stringField(body, 'plan_name') ?? planId
+  const taskName = stringField(body, 'task_name') ?? taskTarget
   try {
     const workspace = workspaceManager.getTaskWorkspace(taskId)
     mkdirSync(join(workspace, 'input'), { recursive: true })
@@ -464,6 +453,9 @@ async function persistTaskDetailForPlanPublish(
         {
           exec_id: taskId,
           task_id: taskId,
+          task_name: taskName,
+          plan_id: planId,
+          plan_name: planName,
           task_target: taskTarget,
           task_config: {
             enable_case_generation: true,
@@ -499,7 +491,13 @@ function extractTaskIdsFromPublishBody(body: Record<string, unknown>): string[] 
     const id = stringField(item as Record<string, unknown>, 'task_id')
     if (id) ids.push(id)
   }
-  return [...new Set(ids)]
+  if (ids.length > 0) return [...new Set(ids)]
+
+  const execId =
+    stringField(body, 'exec_id') ??
+    stringField(body, 'task_id') ??
+    stringField(body, 'case_task_id')
+  return execId ? [execId] : []
 }
 
 async function handlePlanTaskPublish(
@@ -509,7 +507,6 @@ async function handlePlanTaskPublish(
   const planId = stringField(body, 'plan_id')
   if (!planId) return fail(400, 400, 'invalid request: plan_id required')
   const taskIds = extractTaskIdsFromPublishBody(body)
-  if (taskIds.length === 0) return fail(400, 400, 'invalid request: tasks required')
 
   const plan = planContexts.get(planId) ?? {
     plan_id: planId,
@@ -557,7 +554,7 @@ async function handlePlanTaskPublish(
     async: true,
     task_count: taskIds.length,
     exec_ids: taskIds,
-    case_generation: 'TRIGGERED',
+    case_generation: taskIds.length > 0 ? 'TRIGGERED' : 'SKIPPED',
     tasks: triggered,
   })
 }
@@ -645,7 +642,22 @@ async function handleCasePublish(
     initCaseExecutionQueue(
       workspace,
       execId,
-      parsedCases.cases.map(entry => entry.manual.case_id),
+      parsedCases.cases.map((entry, index) => {
+        const raw = rawCases[index]
+        const rawRecord =
+          raw && typeof raw === 'object' && !Array.isArray(raw)
+            ? (raw as Record<string, unknown>)
+            : null
+        const caseCode =
+          rawRecord && typeof rawRecord.case_code === 'string'
+            ? rawRecord.case_code.trim()
+            : undefined
+        return {
+          case_id: entry.manual.case_id,
+          case_name: entry.manual.case_name,
+          ...(caseCode ? { case_code: caseCode } : {}),
+        }
+      }),
       readCaseQueueMode(),
     )
   } catch (error) {

@@ -48,6 +48,8 @@ export type InvokeSubAgentInput = {
   extra_args?: Record<string, string | number | boolean>
   adapter_script?: string
   invoke_key?: string
+  /** Optional task trace handle for Langfuse (passed through from SkillInput). */
+  trace_handle?: import('../langfuse/index.js').InfTestTaskTraceHandle | null
 }
 
 export type InvokeSubAgentOutput = {

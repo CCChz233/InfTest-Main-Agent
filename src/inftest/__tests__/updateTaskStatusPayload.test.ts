@@ -26,7 +26,30 @@ function baseUpdate(overrides: Partial<TaskUpdate> = {}): TaskUpdate {
   }
 }
 
-test('builds strict UpdateTaskStatusRequest with int enums (colleague contract)', () => {
+test('builds strict UpdateTaskStatusRequest with string enums by default', () => {
+  delete process.env.INFTEST_PROXY_STATUS_ENUM_FORMAT
+  const payload = buildUpdateTaskStatusPayload(
+    baseUpdate({
+      agent_name: 'test_generation',
+      task_status: 'RUNNING',
+      total_tokens: 42,
+      output_json: '{"k":"v"}',
+      step_log: 'log line',
+      start_time: '2026-05-29T08:00:00.000Z',
+      end_time: '2026-05-29T08:00:05.000Z',
+    }),
+  )
+  expect(payload.task_id).toBe('task-123')
+  expect(payload.agent_name).toBe('CASE_GENERATION_AGENT')
+  expect(payload.agent_status).toBe('RUNNING')
+  expect(payload.total_tokens).toBe(42)
+  expect(payload.output_json).toBe('{"k":"v"}')
+  expect(payload.step_log).toBe('log line')
+  expect(payload.start_time).toBe('2026-05-29T08:00:00Z')
+  expect(payload.end_time).toBe('2026-05-29T08:00:05Z')
+})
+
+test('builds UpdateTaskStatusRequest with int enums when INFTEST_PROXY_STATUS_ENUM_FORMAT=int', () => {
   process.env.INFTEST_PROXY_STATUS_ENUM_FORMAT = 'int'
   const payload = buildUpdateTaskStatusPayload(
     baseUpdate({
@@ -59,6 +82,19 @@ test('builds strict UpdateTaskStatusRequest with int enums (colleague contract)'
       'total_tokens',
     ].sort(),
   )
+})
+
+test('FAILED and SUCCESS map to distinct string names by default', () => {
+  delete process.env.INFTEST_PROXY_STATUS_ENUM_FORMAT
+  const failed = buildUpdateTaskStatusPayload(
+    baseUpdate({ agent_name: 'test_executor', task_status: 'FAILED' }),
+  )
+  const success = buildUpdateTaskStatusPayload(
+    baseUpdate({ agent_name: 'test_executor', task_status: 'SUCCESS' }),
+  )
+  expect(failed.agent_name).toBe('CASE_EXECUTION_AGENT')
+  expect(failed.agent_status).toBe('FAILED')
+  expect(success.agent_status).toBe('SUCCESS')
 })
 
 test('FAILED and SUCCESS map to distinct numeric values (2 vs 3)', () => {

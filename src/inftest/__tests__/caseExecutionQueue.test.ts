@@ -4,6 +4,7 @@ import { join } from 'path'
 import {
   caseQueuePath,
   clearDeviceSchedulingArtifacts,
+  ensureCaseExecutionQueueFromWorkspace,
   enrichQueueWithDeviceIds,
   initCaseExecutionQueue,
   loadCaseExecutionQueue,
@@ -43,9 +44,114 @@ test('initCaseExecutionQueue writes pending items in order', () => {
     'pending',
     'pending',
   ])
+  expect(queue.items[0]?.case_id).toBe('case-a')
   expect(queue.mode).toBe('serial')
   expect(existsSync(caseQueuePath(workspace))).toBe(true)
   expect(loadCaseExecutionQueue(workspace)?.exec_id).toBe('exec-001')
+})
+
+test('ensureCaseExecutionQueueFromWorkspace builds queue from test_cases.json', () => {
+  const workspace = makeWorkspace()
+  mkdirSync(join(workspace, 'case_generation'), { recursive: true })
+  writeFileSync(
+    join(workspace, 'case_generation', 'test_cases.json'),
+    JSON.stringify({
+      cases: [
+        {
+          case_id: 'auto-case-1',
+          title: '自动队列用例 1',
+          conditions: '',
+          steps: [{ step_id: '1', action: 'a', expected: 'e' }],
+        },
+        {
+          case_id: 'auto-case-2',
+          title: '自动队列用例 2',
+          conditions: '',
+          steps: [{ step_id: '1', action: 'b', expected: 'e' }],
+        },
+      ],
+    }),
+    'utf8',
+  )
+
+  const queue = ensureCaseExecutionQueueFromWorkspace(workspace, 'exec-auto')
+  expect(queue).not.toBeNull()
+  expect(queue!.items).toHaveLength(2)
+  expect(queue!.items[0]).toMatchObject({
+    case_id: 'auto-case-1',
+    case_name: '自动队列用例 1',
+    status: 'pending',
+  })
+  expect(existsSync(caseQueuePath(workspace))).toBe(true)
+})
+
+test('ensureCaseExecutionQueueFromWorkspace does not overwrite existing queue', () => {
+  const workspace = makeWorkspace()
+  mkdirSync(join(workspace, 'case_generation'), { recursive: true })
+  writeFileSync(
+    join(workspace, 'case_generation', 'test_cases.json'),
+    JSON.stringify({
+      cases: [
+        {
+          case_id: 'case-x',
+          title: 'X',
+          conditions: '',
+          steps: [{ step_id: '1', action: 'a', expected: 'e' }],
+        },
+      ],
+    }),
+    'utf8',
+  )
+  let queue = initCaseExecutionQueue(workspace, 'exec-preserve', [
+    { case_id: 'case-x', case_code: 'TC-X', case_name: 'Published' },
+  ])
+  queue = markCaseStatus(queue, 'case-x', 'done')
+  saveQueue(workspace, queue)
+
+  const ensured = ensureCaseExecutionQueueFromWorkspace(workspace, 'exec-preserve')
+  expect(ensured?.items[0]).toMatchObject({
+    case_id: 'case-x',
+    case_code: 'TC-X',
+    case_name: 'Published',
+    status: 'done',
+  })
+})
+
+test('ensureCaseExecutionQueueFromWorkspace returns null without runnable cases', () => {
+  const workspace = makeWorkspace()
+  expect(ensureCaseExecutionQueueFromWorkspace(workspace, 'exec-empty')).toBeNull()
+})
+
+test('initCaseExecutionQueue persists case_code and case_name on items', () => {
+  const workspace = makeWorkspace()
+  mkdirSync(join(workspace, 'case_generation'), { recursive: true })
+  writeFileSync(
+    join(workspace, 'case_generation', 'test_cases.json'),
+    JSON.stringify({
+      cases: [
+        {
+          case_id: 'case-a',
+          title: '用例 A',
+          conditions: '',
+          steps: [{ step_id: '1', action: 'a', expected: 'e' }],
+        },
+      ],
+    }),
+    'utf8',
+  )
+  const queue = initCaseExecutionQueue(workspace, 'exec-labels', [
+    { case_id: 'case-a', case_code: 'TC-A', case_name: '用例 A' },
+  ])
+  expect(queue.items[0]).toMatchObject({
+    case_id: 'case-a',
+    case_code: 'TC-A',
+    case_name: '用例 A',
+  })
+  const reloaded = loadCaseExecutionQueue(workspace)
+  expect(reloaded?.items[0]).toMatchObject({
+    case_code: 'TC-A',
+    case_name: '用例 A',
+  })
 })
 
 test('nextPendingCase and markCaseStatus advance queue state', () => {

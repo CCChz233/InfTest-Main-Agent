@@ -522,6 +522,11 @@ describe('planner API real endpoints', () => {
       expect(typeof finalPayload?.plan_detail.resources).toBe('string')
       expect(typeof finalPayload?.plan_detail.schedule).toBe('string')
       expect(typeof finalPayload?.plan_detail.deliverables).toBe('string')
+      expect(finalPayload?.plan_detail.test_objectives).toContain('detail-report')
+      expect(finalPayload?.plan_detail.test_objectives).not.toContain(
+        'Validate core quality',
+      )
+      expect(finalPayload?.plan_detail.deliverables).toContain('测试计划')
       expect(generatedTasksCalled).toBe(false)
     } finally {
       ProxyClient.prototype.reportTestPlanDetail = originalReportPlanDetail
@@ -691,6 +696,36 @@ describe('planner API real endpoints', () => {
       new Request(`http://127.0.0.1/tasks/${execId}`),
     )
     expect(queryResponse.status).toBe(200)
+  })
+
+  test('plan-task-publish accepts exec_id without tasks array', async () => {
+    const requestId = 'test-planner-plan-publish-exec-id-only'
+    const response = await handleInfTestTaskApiRequest(
+      plannerPost('/api/plan-task-publish', {
+        request_id: requestId,
+        plan_id: 'plan-exec-only-001',
+        exec_id: 'exec-only-001',
+        plan_detail: { test_objectives: 'objective' },
+        test_strategies: ['FUNCTION'],
+      }),
+    )
+
+    expect(response.status).toBe(200)
+    const body = (await response.json()) as {
+      code: number
+      data: {
+        task_count?: number
+        exec_ids?: string[]
+        case_generation?: string
+      }
+    }
+    expect(body.code).toBe(0)
+    expect(body.data.task_count).toBe(1)
+    expect(body.data.exec_ids).toEqual(['exec-only-001'])
+    expect(body.data.case_generation).toBe('TRIGGERED')
+
+    const log = readLog(requestId)
+    expect(log.validation_ok).toBe(true)
   })
 
   test('case-publish requires exec_id when plan has multiple tasks', async () => {

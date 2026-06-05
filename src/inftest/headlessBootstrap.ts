@@ -1,5 +1,6 @@
 import { enableConfigs } from 'src/utils/config.js'
 import { applyConfigEnvironmentVariables } from 'src/utils/managedEnv.js'
+import { initLangfuse } from 'src/services/langfuse/client.js'
 import { ensureInfTestConfigLoaded } from './config/loadInfTestConfig.js'
 
 let bootstrapped = false
@@ -28,5 +29,6 @@ export function bootstrapInfTestHeadless(): void {
   ensureInfTestConfigLoaded()
   enableConfigs()
   applyConfigEnvironmentVariables()
+  initLangfuse()
   bootstrapped = true
 }

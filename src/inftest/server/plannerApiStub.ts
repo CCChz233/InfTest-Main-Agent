@@ -273,28 +273,6 @@ function validatePlannerApiStubBody(
   }
 
   if (
-    endpoint === '/api/plan-task-publish' &&
-    !hasAnyField(bodyRecord, [
-      'tasks',
-      'task_list',
-      'new_tasks',
-      'deleted_task_ids',
-      'plan_detail',
-    ])
-  ) {
-    return {
-      success: false,
-      issues: [
-        {
-          path: ['tasks'],
-          message:
-            'plan-task-publish requires tasks, task_list, new_tasks, deleted_task_ids, or plan_detail',
-        },
-      ],
-    }
-  }
-
-  if (
     (endpoint === '/api/user-instruction' || endpoint === '/api/payload') &&
     !stringField(bodyRecord, 'plan_id') &&
     !execIdField(bodyRecord)

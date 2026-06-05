@@ -27,6 +27,7 @@ import { registerInfTestSessionManager } from '../taskSessionRegistry.js'
 import { readExecutableCasesFromTestCases } from './casePublishArtifacts.js'
 import {
   caseExecutionCoordinateDone,
+  enrichQueueWithCaseLabels,
   enrichQueueWithDeviceIds,
   hasIncompleteCaseQueue,
   loadCaseExecutionQueue,
@@ -424,7 +425,7 @@ export function resolveCaseExecutionStartStage(taskId: string): InfTestStage {
   }
   const queue = loadCaseExecutionQueue(workspace)
   if (queue) {
-    let resetQueue = resetRunningCasesToPending(queue)
+    let resetQueue = enrichQueueWithCaseLabels(workspace, resetRunningCasesToPending(queue))
     const fullBind = loadFullDeviceCaseBind(workspace)
     if (fullBind) {
       resetQueue = enrichQueueWithDeviceIds(resetQueue, fullBind)

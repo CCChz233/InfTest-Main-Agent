@@ -94,6 +94,7 @@ export class ReportSkill implements InfTestSkill {
       workspace: input.workspace,
       output_json: outputJson,
       timeout_seconds: this.timeoutSeconds,
+      trace_handle: input.trace_handle,
       adapter_script: 'scripts/inftest_real_report_agent_adapter.py',
       extra_args: buildReportAgentExtraArgs(input.workspace),
     })

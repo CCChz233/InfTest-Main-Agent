@@ -1,3 +1,4 @@
+import type { InfTestTaskTraceHandle } from '../langfuse/index.js'
 import type { TaskSession } from '../schemas/session.js'
 import type { InfTestStage } from '../schemas/task.js'
 
@@ -6,6 +7,8 @@ export type SkillInput = {
   workspace: string
   session: TaskSession
   signal?: AbortSignal
+  /** Task-level Langfuse trace handle (AGENT_CONTEXT §12). */
+  trace_handle?: InfTestTaskTraceHandle | null
 }
 
 export type SkillTelemetry = {

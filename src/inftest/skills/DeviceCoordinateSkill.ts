@@ -1,29 +1,30 @@
-import { readFileSync, existsSync } from 'fs'
-import { access, copyFile, readFile } from 'fs/promises'
+import { existsSync, mkdirSync } from 'fs'
+import { access } from 'fs/promises'
 import { join } from 'path'
-import {
-  buildSubAgentStepLog,
-  SubAgentAdapter,
-} from '../adapters/SubAgentAdapter.js'
-import { getInfTestConfig } from '../config/loadInfTestConfig.js'
+import { buildSubAgentStepLog } from '../adapters/SubAgentAdapter.js'
 import { WorkspaceManager } from '../adapters/WorkspaceManager.js'
 import { logEvent } from '../observability/logger.js'
 import { readCaseQueueMode } from '../server/caseExecutionQueue.js'
 import { readExecutableCasesFromTestCases } from '../server/casePublishArtifacts.js'
 import {
-  buildDeviceSchedulerExtraArgs,
-  loadPlanConfig,
-} from '../server/planContextArtifacts.js'
+  DeviceAgentSearchError,
+  resolveDeviceAgentCwd,
+  runDeviceAgentSearch,
+} from '../server/deviceAgentSearch.js'
+import {
+  bindDevicesLocally,
+  buildDeviceBindingsPayload,
+  buildDeviceCaseBindArtifact,
+  buildScheduleInfo,
+  deviceIdsToScheduledDevices,
+  resolveMaxScheduleDeviceNum,
+} from '../server/deviceCaseBinding.js'
+import { loadPlanConfig } from '../server/planContextArtifacts.js'
 import {
   buildDeviceCaseBindArtifactForCases,
   buildManualCases,
 } from './staticArtifacts.js'
 import type { InfTestSkill, SkillInput, SkillResult } from './types.js'
-
-type DeviceSchedulerSubAgent = Pick<SubAgentAdapter, 'invoke'>
-
-const REAL_DEVICE_SCHEDULER_ADAPTER =
-  'scripts/inftest_real_device_scheduler_adapter.py'
 
 function resolveDeviceId(configuredDeviceId?: string): string {
   if (configuredDeviceId) return configuredDeviceId
@@ -39,25 +40,11 @@ function readBooleanEnv(name: string): boolean {
 }
 
 function shouldUseRealDeviceScheduler(): boolean {
-  if (readBooleanEnv('INFTEST_REAL_DEVICE_SCHEDULER')) return true
-  return hasConfiguredRealDeviceSchedulerCommand()
+  return readBooleanEnv('INFTEST_REAL_DEVICE_SCHEDULER')
 }
 
 function isStrictRealMode(): boolean {
   return readBooleanEnv('INFTEST_REAL_ONLY')
-}
-
-function hasConfiguredRealDeviceSchedulerCommand(): boolean {
-  if (process.env.INFTEST_DEVICE_AGENT_CMD?.trim()) return true
-  const configured = getInfTestConfig()?.subagents?.device_scheduler?.command
-  return Boolean(configured?.trim())
-}
-
-function usesBundledDeviceSchedulerAdapter(): boolean {
-  return (
-    readBooleanEnv('INFTEST_REAL_DEVICE_SCHEDULER') &&
-    !process.env.INFTEST_DEVICE_AGENT_CMD?.trim()
-  )
 }
 
 async function pathExists(path: string): Promise<boolean> {
@@ -77,7 +64,7 @@ async function loadExecutableCases(
   if (!(await pathExists(testCasesPath))) {
     return buildManualCases(taskId)
   }
-  const payload = JSON.parse(await readFile(testCasesPath, 'utf8')) as unknown
+  const payload = JSON.parse(await Bun.file(testCasesPath).text()) as unknown
   const cases = readExecutableCasesFromTestCases(payload)
   return cases.length > 0 ? cases : buildManualCases(taskId)
 }
@@ -89,167 +76,199 @@ export class DeviceCoordinateSkill implements InfTestSkill {
   constructor(
     private readonly workspaceManager = new WorkspaceManager(),
     private readonly deviceId?: string,
-    private readonly subAgent: DeviceSchedulerSubAgent = new SubAgentAdapter(),
   ) {}
 
   private async runRealDeviceScheduler(input: SkillInput): Promise<SkillResult> {
-    const outputPath = join(input.workspace, 'device_scheduling', 'subagent_output.json')
-    const canonicalBindPath = join(
-      input.workspace,
-      'device_scheduling',
-      'device_case_bind.json',
-    )
-    const canonicalBindingsPath = join(
-      input.workspace,
-      'device_scheduling',
-      'device_bindings.json',
-    )
-    const canonicalResultPath = join(input.workspace, 'device_scheduling', 'result.json')
+    const schedulingDir = join(input.workspace, 'device_scheduling')
+    mkdirSync(schedulingDir, { recursive: true })
+
+    const canonicalBindPath = join(schedulingDir, 'device_case_bind.json')
+    const canonicalBindingsPath = join(schedulingDir, 'device_bindings.json')
+    const canonicalResultPath = join(schedulingDir, 'result.json')
+    const scheduleInfoPath = join(schedulingDir, 'schedule_info.json')
+    const subagentOutputPath = join(schedulingDir, 'subagent_output.json')
+
     const planConfig = loadPlanConfig(input.workspace)
-    const extraArgs = buildDeviceSchedulerExtraArgs(planConfig)
+    const maxParallel = resolveMaxScheduleDeviceNum(input.workspace, planConfig)
+    const cases = await loadExecutableCases(input.workspace, input.task_id)
 
+    if (cases.length === 0) {
+      return {
+        status: 'FAILED',
+        artifacts: {},
+        error: {
+          code: 'MISSING_TEST_CASES',
+          message: 'No executable cases found in case_generation/test_cases.json',
+        },
+      }
+    }
+
+    if (!resolveDeviceAgentCwd()) {
+      return {
+        status: 'FAILED',
+        artifacts: {},
+        error: {
+          code: 'DEVICE_AGENT_CWD_MISSING',
+          message:
+            'Set INFTEST_DEVICE_AGENT_CWD to the device_agent repo root, or place device_agent next to InfTest-Main-Agent.',
+        },
+      }
+    }
+
+    const startedAt = Date.now()
     try {
-      const result = await this.subAgent.invoke({
-        agent_name: 'device_scheduler',
-        task_id: input.task_id,
+      const search = await runDeviceAgentSearch({
         workspace: input.workspace,
-        output_json: outputPath,
-        extra_args: Object.keys(extraArgs).length > 0 ? extraArgs : undefined,
-        adapter_script: usesBundledDeviceSchedulerAdapter()
-          ? REAL_DEVICE_SCHEDULER_ADAPTER
-          : undefined,
+        maxDevices: maxParallel,
+        failIfEmpty: isStrictRealMode() || shouldUseRealDeviceScheduler(),
       })
-      if (!result.success) {
-        return {
-          status: 'FAILED',
-          artifacts: {},
-          error: {
-            code: 'DEVICE_SCHEDULER_INVOKE_FAILED',
-            message:
-              result.error ??
-              'device_scheduler sub-agent exited without success',
-          },
-          telemetry: {
-            agent_name: 'device_scheduler',
-            output_json: result.output_json,
-            step_log: buildSubAgentStepLog(result.stdout_log, result.stderr_log),
-          },
-        }
-      }
 
-      const bindFromSubagent =
-        result.output?.artifacts.device_case_bind ??
-        result.output?.artifacts.device_case_bindings
-      const bindingsFromSubagent = result.output?.artifacts.device_bindings
+      const source = 'device_agent_search'
+      const devices = deviceIdsToScheduledDevices(search.deviceIds)
+      const bind = bindDevicesLocally(input.task_id, cases.length, devices, source)
+      const bindingsPayload = buildDeviceBindingsPayload(input.task_id, bind, cases)
+      const caseBindPayload = buildDeviceCaseBindArtifact(
+        cases,
+        bindingsPayload.bindings,
+      )
+      const scheduleInfo = buildScheduleInfo(
+        input.task_id,
+        source,
+        bind,
+        cases.length,
+      )
 
-      if (!bindFromSubagent || !(await pathExists(bindFromSubagent))) {
-        return {
-          status: 'FAILED',
-          artifacts: {},
-          error: {
-            code: 'DEVICE_CASE_BIND_MISSING',
-            message:
-              'Real device_scheduler did not produce device_case_bind.json',
-          },
-          telemetry: {
-            agent_name: 'device_scheduler',
-            output_json: result.output_json,
-            step_log: buildSubAgentStepLog(result.stdout_log, result.stderr_log),
-          },
-        }
-      }
+      await this.workspaceManager.writeJson(
+        input.workspace,
+        'device_scheduling/device_bindings.json',
+        bindingsPayload,
+      )
+      await this.workspaceManager.writeJson(
+        input.workspace,
+        'device_scheduling/device_case_bind.json',
+        caseBindPayload,
+      )
+      await this.workspaceManager.writeJson(
+        input.workspace,
+        'device_scheduling/schedule_info.json',
+        scheduleInfo,
+      )
 
-      await copyFile(bindFromSubagent, canonicalBindPath)
-
-      if (bindingsFromSubagent && (await pathExists(bindingsFromSubagent))) {
-        await copyFile(bindingsFromSubagent, canonicalBindingsPath)
-      } else {
-        const bindPayload = JSON.parse(await readFile(canonicalBindPath, 'utf8')) as unknown
-        await this.workspaceManager.writeJson(
-          input.workspace,
-          'device_scheduling/device_bindings.json',
-          bindPayload,
-        )
-      }
-
-      const outputRaw = await readFile(outputPath, 'utf8')
-      const outputRecord = JSON.parse(outputRaw) as Record<string, unknown>
-      const scheduleInfoPath = result.output?.artifacts.device_scheduling_info
-      await this.workspaceManager.writeJson(input.workspace, 'device_scheduling/result.json', {
+      const durationMs = Date.now() - startedAt
+      const subagentOutput = {
         success: true,
-        source: 'real_subagent',
         agent_name: 'device_scheduler',
+        status: 'SUCCESS',
         task_id: input.task_id,
-        subagent_output: outputRecord,
-        device_case_bind: canonicalBindPath,
-        device_bindings: canonicalBindingsPath,
-        ...(scheduleInfoPath ? { schedule_info: scheduleInfoPath } : {}),
-      })
-      const scheduleInfoFile = join(input.workspace, 'device_scheduling', 'schedule_info.json')
-      if (existsSync(scheduleInfoFile)) {
-        try {
-          const scheduleInfo = JSON.parse(readFileSync(scheduleInfoFile, 'utf8')) as {
-            devices?: Array<{ device_id?: string }>
-            case_count?: number
-          }
-          const deviceIds = new Set(
-            (scheduleInfo.devices ?? [])
-              .map(row => row.device_id?.trim())
-              .filter((id): id is string => Boolean(id)),
-          )
-          logEvent('info', 'coordinate.schedule.complete', {
-            task_id: input.task_id,
-            device_count: deviceIds.size,
-            case_count: scheduleInfo.case_count ?? 0,
-            distinct_device_ids: [...deviceIds],
-            queue_mode: readCaseQueueMode(),
-          })
-        } catch {
-          /* schedule_info parse optional */
-        }
+        artifacts: {
+          device_bindings: canonicalBindingsPath,
+          device_case_bind: canonicalBindPath,
+          device_scheduling_info: scheduleInfoPath,
+          available_devices: search.availableOutputPath,
+        },
+        metrics: {
+          duration_ms: durationMs,
+          case_count: cases.length,
+          device_count: devices.length,
+          search_duration_ms: search.durationMs,
+        },
+        error: null,
       }
+      await this.workspaceManager.writeJson(
+        input.workspace,
+        'device_scheduling/subagent_output.json',
+        subagentOutput,
+      )
+      await this.workspaceManager.writeJson(
+        input.workspace,
+        'device_scheduling/result.json',
+        {
+          success: true,
+          source: 'device_agent_search',
+          agent_name: 'device_scheduler',
+          task_id: input.task_id,
+          subagent_output: subagentOutput,
+          device_case_bind: canonicalBindPath,
+          device_bindings: canonicalBindingsPath,
+          schedule_info: scheduleInfoPath,
+          available_devices: search.availableOutputPath,
+        },
+      )
+
+      const deviceIds = new Set(devices.map(device => device.device_id))
+      logEvent('info', 'coordinate.schedule.complete', {
+        task_id: input.task_id,
+        device_count: deviceIds.size,
+        case_count: cases.length,
+        distinct_device_ids: [...deviceIds],
+        queue_mode: readCaseQueueMode(),
+        source,
+      })
+
+      const stepLog = buildSubAgentStepLog(search.stdout, search.stderr)
       return {
         status: 'SUCCESS',
         artifacts: {
           device_scheduling_result: canonicalResultPath,
           device_case_bind: canonicalBindPath,
           device_bindings: canonicalBindingsPath,
-          subagent_device_scheduler_result: outputPath,
+          subagent_device_scheduler_result: subagentOutputPath,
         },
-        message: 'Generated device bindings from real device_scheduler agent',
+        message: 'Generated device bindings from device_agent search',
         telemetry: {
           agent_name: 'device_scheduler',
-          total_tokens: result.output?.metrics?.total_tokens ?? 0,
-          output_json: outputRaw,
-          step_log: buildSubAgentStepLog(result.stdout_log, result.stderr_log),
+          total_tokens: 0,
+          output_json: JSON.stringify(subagentOutput),
+          step_log: stepLog,
         },
       }
     } catch (error) {
+      const durationMs = Date.now() - startedAt
+      const isSearchError = error instanceof DeviceAgentSearchError
+      const code = isSearchError ? error.code : 'DEVICE_SCHEDULING_FAILED'
       const message = error instanceof Error ? error.message : String(error)
+      const stdout = isSearchError ? error.stdout : ''
+      const stderr = isSearchError ? error.stderr : ''
+
+      const failedOutput = {
+        success: false,
+        agent_name: 'device_scheduler',
+        status: 'FAILED',
+        task_id: input.task_id,
+        artifacts: {},
+        metrics: { duration_ms: durationMs },
+        error: { code, message },
+      }
+      if (existsSync(schedulingDir)) {
+        await this.workspaceManager.writeJson(
+          input.workspace,
+          'device_scheduling/subagent_output.json',
+          failedOutput,
+        )
+      }
+
       return {
         status: 'FAILED',
         artifacts: {},
-        error: {
-          code: 'DEVICE_SCHEDULER_INVOKE_ERROR',
-          message,
+        error: { code, message },
+        telemetry: {
+          agent_name: 'device_scheduler',
+          output_json: JSON.stringify(failedOutput),
+          step_log: buildSubAgentStepLog(stdout, stderr),
         },
       }
     }
   }
 
   async run(input: SkillInput): Promise<SkillResult> {
-    const realSchedulerConfigured =
-      hasConfiguredRealDeviceSchedulerCommand() ||
-      usesBundledDeviceSchedulerAdapter()
-
-    if (isStrictRealMode() && !realSchedulerConfigured) {
+    if (isStrictRealMode() && !shouldUseRealDeviceScheduler()) {
       return {
         status: 'FAILED',
         artifacts: {},
         error: {
           code: 'REAL_DEVICE_SCHEDULER_COMMAND_MISSING',
           message:
-            'Strict real mode requires INFTEST_DEVICE_AGENT_CMD, config.subagents.device_scheduler, or INFTEST_REAL_DEVICE_SCHEDULER=1.',
+            'Strict real mode requires INFTEST_REAL_DEVICE_SCHEDULER=1 for device_agent search.',
         },
       }
     }
@@ -265,7 +284,7 @@ export class DeviceCoordinateSkill implements InfTestSkill {
         error: {
           code: 'REAL_DEVICE_SCHEDULING_REQUIRED',
           message:
-            'Strict real mode is enabled, but real device_scheduler is unavailable. Set INFTEST_REAL_DEVICE_SCHEDULER=1 or INFTEST_DEVICE_AGENT_CMD.',
+            'Strict real mode is enabled, but real device scheduling is unavailable. Set INFTEST_REAL_DEVICE_SCHEDULER=1.',
         },
       }
     }

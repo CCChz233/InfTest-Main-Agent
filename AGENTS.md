@@ -2,7 +2,21 @@
 
 This file provides guidance to Codex (Codex.ai/code) when working with code in this repository.
 
-## Project Overview
+## InfTest Main Agent（优先阅读）
+
+本仓库在 CCB 运行时之上提供 **InfTest 主 Agent** 测试编排服务。做 InfTest 相关任务时：
+
+1. **先读** [inftest_docs/AGENT_CONTEXT.md](inftest_docs/AGENT_CONTEXT.md)（冷启动、架构、已知坑、修改边界）
+2. **默认只改**：`src/inftest/`、`scripts/inftest_*`、`inftest_docs/`
+3. **不要改**（除非用户明确授权）：`inftest_execute_agent`、`inftest_proxy` 等外部仓库
+4. **不要**按 CCB `queryLoop` / REPL 思路改 InfTest 业务（`StatefulRunner` + `skills/` 才是主链路）
+5. 人类联调文档：[inftest_docs/InfTest_联调手册.md](inftest_docs/InfTest_联调手册.md)
+
+启动 InfTest HTTP 服务：`bun run inftest:server`（`:8787`），不是 `bun run dev`。
+
+---
+
+## Project Overview (CCB)
 
 This is a **reverse-engineered / decompiled** version of Anthropic's official Codex CLI tool. The goal is to restore core functionality while trimming secondary capabilities. Many modules are stubbed or feature-flagged off. TypeScript strict mode is enforced（见 Working with This Codebase 段的 tsc 要求）。
 

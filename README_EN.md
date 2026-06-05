@@ -1,158 +1,89 @@
-# Claude Code Best V5 (CCB)
+# InfTest Main Agent
 
-[![GitHub Stars](https://img.shields.io/github/stars/claude-code-best/claude-code?style=flat-square&logo=github&color=yellow)](https://github.com/claude-code-best/claude-code/stargazers)
-[![GitHub Contributors](https://img.shields.io/github/contributors/claude-code-best/claude-code?style=flat-square&color=green)](https://github.com/claude-code-best/claude-code/graphs/contributors)
-[![GitHub Issues](https://img.shields.io/github/issues/claude-code-best/claude-code?style=flat-square&color=orange)](https://github.com/claude-code-best/claude-code/issues)
-[![GitHub License](https://img.shields.io/github/license/claude-code-best/claude-code?style=flat-square)](https://github.com/claude-code-best/claude-code/blob/main/LICENSE)
-[![Last Commit](https://img.shields.io/github/last-commit/claude-code-best/claude-code?style=flat-square&color=blue)](https://github.com/claude-code-best/claude-code/commits/main)
 [![Bun](https://img.shields.io/badge/runtime-Bun-black?style=flat-square&logo=bun)](https://bun.sh/)
 
-> Which Claude do you like? The open source one is the best.
+**InfTest Main Agent** orchestrates the test lifecycle (plan → case generation → device scheduling → execution → reporting) over HTTP for a proxy/platform service, and invokes child agents (execution, report, device scheduler) via CLI adapters.
 
-A reverse-engineered / decompiled source restoration of Anthropic's official [Claude Code](https://docs.anthropic.com/en/docs/claude-code) CLI tool. The goal is to reproduce most of Claude Code's functionality and engineering capabilities. It's abbreviated as CCB.
+> For the underlying CCB REPL runtime, see [README_CCB.md](./README_CCB.md) and [docs/](docs/).
 
-[Documentation (Chinese)](https://ccb.agent-aura.top/) — PR contributions welcome.
+---
 
-Sponsor placeholder.
+## Architecture
 
-- [x] v1: Basic runability and type checking pass
-- [x] V2: Complete engineering infrastructure
-  - [ ] Biome formatting may not be implemented first to avoid code conflicts
-  - [x] Build pipeline complete, output runnable on both Node.js and Bun
-- [x] V3: Extensive documentation and documentation site improvements
-- [x] V4: Large-scale test suite for improved stability
-  - [x] Buddy pet feature restored [Docs](https://ccb.agent-aura.top/docs/features/buddy)
-  - [x] Auto Mode restored [Docs](https://ccb.agent-aura.top/docs/safety/auto-mode)
-  - [x] All features now configurable via environment variables instead of `bun --feature`
-- [x] V5: Enterprise-grade monitoring/reporting, missing tools补全, restrictions removed
-  - [x] Removed anti-distillation code
-  - [x] Web search capability (using Bing) [Docs](https://ccb.agent-aura.top/docs/features/web-browser-tool)
-  - [x] Debug mode support [Docs](https://ccb.agent-aura.top/docs/features/debug-mode)
-  - [x] Disabled auto-updates
-  - [x] Custom Sentry error reporting support [Docs](https://ccb.agent-aura.top/docs/internals/sentry-setup)
-  - [x] Custom GrowthBook support (GB is open source — configure your own feature flag platform) [Docs](https://ccb.agent-aura.top/docs/internals/growthbook-adapter)
-  - [x] Custom login mode — configure Claude models your way
-- [ ] V6: Large-scale refactoring, full modular packaging
-  - [ ] V6 will be a new branch; main branch will be archived as a historical version
+```text
+Proxy ──HTTP──► Main Agent :8787
+                    │
+                    ├── StatefulRunner (DATA_GEN → COORDINATE → EXECUTING → REFLECTING)
+                    ├── CLI adapters (scripts/inftest_real_*_adapter.py)
+                    └── Outbound ──► Proxy :5050 (status / plan / report upload)
+```
 
-> I don't know how long this project will survive. Star + Fork + git clone + .zip is the safest bet.
->
-> This project updates rapidly — Opus continuously optimizes in the background, with new changes almost every few hours.
->
-> Claude has burned over $1000, out of budget, switching to GLM to continue; @zai-org GLM 5.1 is quite capable.
+Core code: `src/inftest/` · Entry: `scripts/inftest_task_api.ts` → `server/taskApi.ts`.
+
+---
+
+## Prerequisites
+
+- [Bun](https://bun.sh/) >= 1.2
+- Production: `INFTEST_RUNNER=stateful`
+- Child agent paths via env (see ops guide)
+
+---
 
 ## Quick Start
 
-### Prerequisites
-
-Make sure you're on the latest version of Bun, otherwise you'll run into all sorts of weird bugs. Run `bun upgrade`!
-
-- [Bun](https://bun.sh/) >= 1.3.11
-- Standard Claude Code configuration — each provider has its own setup method
-
-### Install
-
 ```bash
 bun install
+bun run inftest:server
+curl http://127.0.0.1:8787/health
 ```
 
-### Run
+Production (systemd): `inftest-main-agent` on port `8787`, config under `/etc/inftest-main-agent/`.
 
-```bash
-# Dev mode — if you see version 888, it's working
-bun run dev
+---
 
-# Build
-bun run build
+## Integration flow
+
+```text
+POST /api/generate-plan
+POST /api/plan-task-publish
+POST /api/case-publish
+POST /api/task-report-generate
 ```
 
-The build uses code splitting (`build.ts`), outputting to `dist/` (entry `dist/cli.js` + ~450 chunk files).
+`plan-task-publish` does **not** require a `tasks` array; `exec_id` + `plan_detail` is accepted.
 
-The build output runs on both Bun and Node.js — you can publish to a private registry and run directly.
+Details: [inftest_docs/InfTest_联调手册.md](./inftest_docs/InfTest_联调手册.md) (Chinese ops guide).
 
-If you encounter a bug, please open an issue — we'll prioritize it.
+---
 
-### First-time Setup /login
+## Scripts
 
-After the first run, enter `/login` in the REPL to access the login configuration screen. Select **Anthropic Compatible** to connect to third-party API-compatible services (no Anthropic account required).
+| Command | Description |
+|---------|-------------|
+| `bun run inftest:server` | Start HTTP API |
+| `bun run inftest:fake-e2e` | Local fake E2E |
+| `bun test src/inftest/__tests__/` | InfTest unit tests |
 
-Fields to fill in:
+---
 
-| Field | Description | Example |
-|-------|-------------|---------|
-| Base URL | API service URL | `https://api.example.com/v1` |
-| API Key | Authentication key | `sk-xxx` |
-| Haiku Model | Fast model ID | `claude-haiku-4-5-20251001` |
-| Sonnet Model | Balanced model ID | `claude-sonnet-4-6` |
-| Opus Model | High-performance model ID | `claude-opus-4-6` |
+## Documentation
 
-- **Tab / Shift+Tab** to switch fields, **Enter** to confirm and move to the next, press Enter on the last field to save
-- Model fields auto-fill from current environment variables
-- Configuration saves to `~/.claude/settings.json` under the `env` key, effective immediately
+| Audience | Doc |
+|----------|-----|
+| **AI agent cold start** | [inftest_docs/AGENT_CONTEXT.md](./inftest_docs/AGENT_CONTEXT.md) |
+| **Ops / integration** | [inftest_docs/InfTest_联调手册.md](./inftest_docs/InfTest_联调手册.md) |
+| **API gap summary** | [inftest_docs/InfTest_接口实现对照.md](./inftest_docs/InfTest_接口实现对照.md) |
+| **Protocol (authoritative)** | [inftest_docs/InfTest 接口文档智能体代理与主agent.md](./inftest_docs/InfTest%20接口文档智能体代理与主agent.md) |
+| **Index** | [inftest_docs/README.md](./inftest_docs/README.md) |
+| **Chinese README** | [README.md](./README.md) |
 
-You can also edit `~/.claude/settings.json` directly:
+---
 
-```json
-{
-  "env": {
-    "ANTHROPIC_BASE_URL": "https://api.example.com/v1",
-    "ANTHROPIC_AUTH_TOKEN": "sk-xxx",
-    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4-5-20251001",
-    "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-sonnet-4-6",
-    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-4-6"
-  }
-}
-```
+## CCB runtime
 
-> Supports all Anthropic API-compatible services (e.g., OpenRouter, AWS Bedrock proxies, etc.) as long as the interface is compatible with the Messages API.
+This repo also ships **Claude Code Best (CCB)** (`bun run dev`, feature flags, Mintlify docs at [ccb.agent-aura.top](https://ccb.agent-aura.top/)).
 
-## Feature Flags
+- CCB readme: [README_CCB.md](./README_CCB.md)
 
-All feature toggles are enabled via `FEATURE_<FLAG_NAME>=1` environment variables, for example:
-
-```bash
-FEATURE_BUDDY=1 FEATURE_FORK_SUBAGENT=1 bun run dev
-```
-
-See [`docs/features/`](docs/features/) for detailed descriptions of each feature. Contributions welcome.
-
-## VS Code Debugging
-
-The TUI (REPL) mode requires a real terminal and cannot be launched directly via VS Code's launch config. Use **attach mode**:
-
-### Steps
-
-1. **Start inspect server in terminal**:
-   ```bash
-   bun run dev:inspect
-   ```
-   This outputs an address like `ws://localhost:8888/xxxxxxxx`.
-
-2. **Attach debugger from VS Code**:
-   - Set breakpoints in `src/` files
-   - Press F5 → select **"Attach to Bun (TUI debug)"**
-
-## Documentation & Links
-
-- **Online docs (Mintlify)**: [ccb.agent-aura.top](https://ccb.agent-aura.top/) — source in [`docs/`](docs/), PR contributions welcome
-- **DeepWiki**: <https://deepwiki.com/claude-code-best/claude-code>
-
-## Contributors
-
-<a href="https://github.com/claude-code-best/claude-code/graphs/contributors">
-  <img src="https://contrib.rocks/image?repo=claude-code-best/claude-code" />
-</a>
-
-## Star History
-
-<a href="https://www.star-history.com/?repos=claude-code-best%2Fclaude-code&type=date&legend=top-left">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/image?repos=claude-code-best%2Fclaude-code&type=date&theme=dark&legend=top-left" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/image?repos=claude-code-best%2Fclaude-code&type=date&legend=top-left" />
-   <img alt="Star History Chart" src="https://api.star-history.com/image?repos=claude-code-best%2Fclaude-code&type=date&legend=top-left" />
- </picture>
-</a>
-
-## License
-
-This project is for educational and research purposes only. All rights to Claude Code belong to [Anthropic](https://www.anthropic.com/).
+For InfTest work, read `inftest_docs/AGENT_CONTEXT.md` first; do not apply CCB REPL patterns to InfTest business logic.

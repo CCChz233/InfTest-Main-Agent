@@ -6,7 +6,10 @@ import {
   terminateRunningSubAgents,
 } from '../adapters/SubAgentAdapter.js'
 import {
+  ensureCaseExecutionQueueFromWorkspace,
   ensureFullDeviceCaseBindBackup,
+  caseTracingItemFromQueueItem,
+  enrichQueueWithCaseLabels,
   enrichQueueWithDeviceIds,
   loadCaseExecutionQueue,
   loadFullDeviceCaseBind,
@@ -14,6 +17,7 @@ import {
   nextPendingCase,
   persistDeviceCaseBindSlice,
   readCaseQueueMode,
+  runCaseWithTracing,
   saveCaseExecutionQueue,
   sliceDeviceCaseBind,
   type CaseExecutionQueue,
@@ -40,6 +44,8 @@ import {
   reportCaseQueueItemRunning,
 } from '../server/caseExecutionReporter.js'
 import { getRegisteredInfTestSessionManager } from '../taskSessionRegistry.js'
+import { withDeviceOccupancy } from '../server/deviceOccupancy.js'
+import { buildExecutionModelExtraArgs } from '../server/planContextArtifacts.js'
 import { buildExecutionAgentExtraArgs } from '../server/userInstructionStore.js'
 import type { InfTestSkill, SkillInput, SkillResult } from './types.js'
 
@@ -93,8 +99,10 @@ async function invokeExecutionAgent(
     timeout_seconds: timeoutSeconds,
     adapter_script: 'scripts/inftest_real_execution_agent_adapter.py',
     invoke_key: options.invoke_key,
+    trace_handle: input.trace_handle,
     extra_args: {
       ...buildExecutionAgentExtraArgs(input.workspace),
+      ...buildExecutionModelExtraArgs(input.workspace),
       ...options.extra_args,
     },
   })
@@ -370,92 +378,100 @@ async function runSingleQueuedCase(
     started_at_ms: caseStartedAtMs,
   })
 
-  const invokeResult = await invokeExecutionAgent(
-    subAgent,
-    input,
-    options.workerOutputJson,
-    timeoutSeconds,
-    {
-      invoke_key: options.invokeKey,
-      extra_args: { case_result_path: options.caseResultPath },
+  const outcome = await runCaseWithTracing(
+    input.trace_handle ?? null,
+    caseTracingItemFromQueueItem(item),
+    async () => {
+      const invokeResult = await invokeExecutionAgent(
+        subAgent,
+        input,
+        options.workerOutputJson,
+        timeoutSeconds,
+        {
+          invoke_key: options.invokeKey,
+          extra_args: { case_result_path: options.caseResultPath },
+        },
+      )
+      Object.assign(extraArtifacts, invokeResult.artifacts)
+
+      if (!invokeResult.success) {
+        await queueSync.set(queue => markCaseStatus(queue, caseId, 'failed'))
+        await reportCaseQueueItemResult({
+          task_id: input.task_id,
+          case_id: caseId,
+          case_status: 'fail',
+          case_result_json: JSON.stringify({
+            task_id: input.task_id,
+            cases: [
+              {
+                case_id: caseId,
+                status: 'fail',
+                error: invokeResult.error ?? 'Execution agent failed',
+              },
+            ],
+          }),
+          started_at_ms: caseStartedAtMs,
+          ended_at_ms: Date.now(),
+        })
+        return {
+          failed: true,
+          failFastStop: failFast,
+          extraArtifacts,
+        } satisfies SingleCaseRunOutcome
+      }
+
+      let sliceRaw: string
+      try {
+        sliceRaw = await readFile(options.caseResultPath, 'utf8')
+      } catch {
+        await queueSync.set(queue => markCaseStatus(queue, caseId, 'failed'))
+        await reportCaseQueueItemFailureWithoutResult({
+          task_id: input.task_id,
+          case_id: caseId,
+          merged: getMerged(),
+          started_at_ms: caseStartedAtMs,
+          ended_at_ms: Date.now(),
+        })
+        return {
+          failed: true,
+          failFastStop: failFast,
+          extraArtifacts,
+        } satisfies SingleCaseRunOutcome
+      }
+
+      await withCaseResultMergeLock(async () => {
+        const nextMerged = mergeCaseResults(getMerged(), sliceRaw, input.task_id)
+        setMerged(nextMerged)
+        saveMergedCaseResult(input.workspace, nextMerged)
+      })
+
+      const failed = isCaseResultFailure(JSON.parse(sliceRaw) as unknown)
+      await queueSync.set(queue =>
+        markCaseStatus(queue, caseId, failed ? 'failed' : 'done'),
+      )
+      await reportCaseQueueItemResult({
+        task_id: input.task_id,
+        case_id: caseId,
+        case_status: failed ? 'fail' : 'pass',
+        case_result_json: sliceRaw,
+        started_at_ms: caseStartedAtMs,
+        ended_at_ms: Date.now(),
+      })
+
+      if (failed && failFast) {
+        writeFinalCaseResultFromMerged(input.workspace, getMerged())
+        writeExecutionSummaryFromMerged(input.workspace, getMerged())
+      }
+
+      return {
+        failed,
+        failFastStop: failed && failFast,
+        extraArtifacts,
+      } satisfies SingleCaseRunOutcome
     },
   )
-  Object.assign(extraArtifacts, invokeResult.artifacts)
 
-  if (!invokeResult.success) {
-    await queueSync.set(queue => markCaseStatus(queue, caseId, 'failed'))
-    await reportCaseQueueItemResult({
-      task_id: input.task_id,
-      case_id: caseId,
-      case_status: 'fail',
-      case_result_json: JSON.stringify({
-        task_id: input.task_id,
-        cases: [
-          {
-            case_id: caseId,
-            status: 'fail',
-            error: invokeResult.error ?? 'Execution agent failed',
-          },
-        ],
-      }),
-      started_at_ms: caseStartedAtMs,
-      ended_at_ms: Date.now(),
-    })
-    return {
-      failed: true,
-      failFastStop: failFast,
-      extraArtifacts,
-    }
-  }
-
-  let sliceRaw: string
-  try {
-    sliceRaw = await readFile(options.caseResultPath, 'utf8')
-  } catch {
-    await queueSync.set(queue => markCaseStatus(queue, caseId, 'failed'))
-    await reportCaseQueueItemFailureWithoutResult({
-      task_id: input.task_id,
-      case_id: caseId,
-      merged: getMerged(),
-      started_at_ms: caseStartedAtMs,
-      ended_at_ms: Date.now(),
-    })
-    return {
-      failed: true,
-      failFastStop: failFast,
-      extraArtifacts,
-    }
-  }
-
-  await withCaseResultMergeLock(async () => {
-    const nextMerged = mergeCaseResults(getMerged(), sliceRaw, input.task_id)
-    setMerged(nextMerged)
-    saveMergedCaseResult(input.workspace, nextMerged)
-  })
-
-  const failed = isCaseResultFailure(JSON.parse(sliceRaw) as unknown)
-  await queueSync.set(queue =>
-    markCaseStatus(queue, caseId, failed ? 'failed' : 'done'),
-  )
-  await reportCaseQueueItemResult({
-    task_id: input.task_id,
-    case_id: caseId,
-    case_status: failed ? 'fail' : 'pass',
-    case_result_json: sliceRaw,
-    started_at_ms: caseStartedAtMs,
-    ended_at_ms: Date.now(),
-  })
-
-  if (failed && failFast) {
-    writeFinalCaseResultFromMerged(input.workspace, getMerged())
-    writeExecutionSummaryFromMerged(input.workspace, getMerged())
-  }
-
-  return {
-    failed,
-    failFastStop: failed && failFast,
-    extraArtifacts,
-  }
+  return outcome
 }
 
 type SingleCaseRunOutcome = {
@@ -687,7 +703,8 @@ async function runQueuedExecution(
 
   ensureFullDeviceCaseBindBackup(input.workspace)
   const mode = queue.mode ?? readCaseQueueMode()
-  let enrichedQueue = enrichQueueWithDeviceIds(queue, fullBind)
+  let enrichedQueue = enrichQueueWithCaseLabels(input.workspace, queue)
+  enrichedQueue = enrichQueueWithDeviceIds(enrichedQueue, fullBind)
   enrichedQueue = { ...enrichedQueue, mode }
   saveCaseExecutionQueue(input.workspace, enrichedQueue)
 
@@ -716,22 +733,39 @@ export class ExecutionSkill implements InfTestSkill {
   ) {}
 
   async run(input: SkillInput): Promise<SkillResult> {
-    const outputJson = join(input.workspace, 'execution', 'result.json')
-    const queue = loadCaseExecutionQueue(input.workspace)
-    if (!queue) {
-      return runLegacySingleExecution(
+    return withDeviceOccupancy(input, async () => {
+      const outputJson = join(input.workspace, 'execution', 'result.json')
+      if (readBooleanEnv('INFTEST_EXECUTION_LEGACY')) {
+        return runLegacySingleExecution(
+          this.subAgent,
+          input,
+          outputJson,
+          this.timeoutSeconds,
+        )
+      }
+
+      let queue = loadCaseExecutionQueue(input.workspace)
+      if (!queue) {
+        queue = ensureCaseExecutionQueueFromWorkspace(
+          input.workspace,
+          input.task_id,
+        )
+      }
+      if (!queue) {
+        return runLegacySingleExecution(
+          this.subAgent,
+          input,
+          outputJson,
+          this.timeoutSeconds,
+        )
+      }
+      return runQueuedExecution(
         this.subAgent,
         input,
         outputJson,
+        queue,
         this.timeoutSeconds,
       )
-    }
-    return runQueuedExecution(
-      this.subAgent,
-      input,
-      outputJson,
-      queue,
-      this.timeoutSeconds,
-    )
+    })
   }
 }

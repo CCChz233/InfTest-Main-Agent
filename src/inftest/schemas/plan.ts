@@ -16,6 +16,8 @@ export const PlanDagEdgeSchema = z.strictObject({
 
 export const PlanDagSchema = z.strictObject({
   task_id: z.string().min(1),
+  plan_id: z.string().min(1).optional(),
+  plan_name: z.string().min(1).optional(),
   version: z.string().min(1),
   nodes: z.array(PlanDagNodeSchema).min(1),
   edges: z.array(PlanDagEdgeSchema),

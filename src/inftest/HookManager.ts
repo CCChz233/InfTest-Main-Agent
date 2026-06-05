@@ -1,8 +1,15 @@
 import { appendFile, mkdir, writeFile } from 'fs/promises'
 import { join } from 'path'
+import {
+  refreshInfTestTraceLabels,
+  runInfTestSpan,
+  spanNameForStage,
+  type InfTestTaskTraceHandle,
+} from './langfuse/index.js'
+import { loadCaseExecutionQueue } from './server/caseExecutionQueue.js'
 import type { StageTransitionRecord, TaskSession } from './schemas/session.js'
 import type { InfTestStage, TaskStatus } from './schemas/task.js'
-import type { InfTestSkill, SkillResult } from './skills/types.js'
+import type { InfTestSkill, SkillInput, SkillResult } from './skills/types.js'
 
 export type InfTestHookEvent = {
   task_id: string
@@ -79,7 +86,11 @@ export class HookManager {
     skill: InfTestSkill,
     result: SkillResult,
     durationMs: number,
+    traceHandle: InfTestTaskTraceHandle | null = null,
   ): Promise<void> {
+    if (skill.stage === 'PLANNING' && result.status === 'SUCCESS' && traceHandle) {
+      refreshInfTestTraceLabels(traceHandle, this.workspace)
+    }
     await this.writeHookEvent(session, 'afterSkillCall', {
       skill: skill.name,
       skill_stage: skill.stage,
@@ -138,6 +149,42 @@ export class HookManager {
     transition: StageTransitionRecord,
   ): Promise<void> {
     await this.appendJsonl('state_transitions.jsonl', transition)
+  }
+
+  /** Stage-level flat span; queued EXECUTING uses per-case spans in ExecutionSkill. */
+  async runSkillWithTracing(
+    traceHandle: InfTestTaskTraceHandle | null,
+    session: TaskSession,
+    skill: InfTestSkill,
+    input: SkillInput,
+    fn: () => Promise<SkillResult>,
+  ): Promise<SkillResult> {
+    const isQueuedExecution =
+      skill.stage === 'EXECUTING' && loadCaseExecutionQueue(input.workspace) !== null
+    if (isQueuedExecution) {
+      return fn()
+    }
+
+    return runInfTestSpan(
+      traceHandle,
+      {
+        name: spanNameForStage(skill.stage),
+        module: skill.name,
+        input: { stage: skill.stage, skill: skill.name },
+      },
+      async span => {
+        const result = await fn()
+        span.update({
+          statusMessage: result.message ?? skill.name,
+          output: {
+            status: result.status,
+            artifacts: result.artifacts,
+          },
+          ...(result.status === 'FAILED' ? { level: 'ERROR' as const } : {}),
+        })
+        return result
+      },
+    )
   }
 
   private async writeHookEvent(

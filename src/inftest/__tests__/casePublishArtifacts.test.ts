@@ -1,9 +1,12 @@
-import { expect, test } from 'bun:test'
+import { afterEach, expect, test } from 'bun:test'
+import { mkdirSync, rmSync, writeFileSync } from 'fs'
+import { join } from 'path'
 import { validCasePublishBody } from './casePublishDocFixtures.js'
 import {
   buildDocFormatCasePublishArtifact,
   casePublishCaseToManualCase,
   casePublishCaseToParsedCase,
+  loadCaseTracingLabelsIndex,
   normalizeDocSteps,
   parseCasePublishCases,
   parseStructuredSteps,
@@ -11,6 +14,21 @@ import {
   readExecutableCasesFromTestCases,
   validateCasePublishBody,
 } from '../server/casePublishArtifacts.js'
+
+const roots: string[] = []
+
+afterEach(() => {
+  for (const root of roots.splice(0)) {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+function makeWorkspace(): string {
+  const root = join('/tmp', `inftest-labels-${Date.now()}-${Math.random()}`)
+  mkdirSync(root, { recursive: true })
+  roots.push(root)
+  return root
+}
 
 test('parseTestSteps supports string and object steps', () => {
   expect(parseTestSteps(['打开 APP', '点击搜索'])).toEqual({
@@ -176,6 +194,30 @@ test('readExecutableCasesFromTestCases supports tree steps and doc cases', () =>
 
   const fromDoc = readExecutableCasesFromTestCases(validCasePublishBody())
   expect(fromDoc.map(item => item.case_id)).toEqual(['case-demo-001'])
+})
+
+test('loadCaseTracingLabelsIndex reads case_name from doc-format test_cases.json', () => {
+  const workspace = makeWorkspace()
+  mkdirSync(join(workspace, 'case_generation'), { recursive: true })
+  writeFileSync(
+    join(workspace, 'case_generation', 'test_cases.json'),
+    JSON.stringify({
+      cases: [
+        {
+          case_id: 'c-label',
+          title: '标签用例',
+          conditions: '',
+          steps: [{ step_id: '1', action: 'a', expected: 'e' }],
+        },
+      ],
+    }),
+    'utf8',
+  )
+  const index = loadCaseTracingLabelsIndex(workspace)
+  expect(index.get('c-label')).toEqual({
+    case_code: 'c-label',
+    case_name: '标签用例',
+  })
 })
 
 test('readExecutableCasesFromTestCases roundtrips doc-format test_cases.json', () => {

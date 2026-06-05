@@ -1,16 +1,18 @@
 # InfTest 主 Agent 多设备并行队列调度设计
 
 > 日期：2026-06-01  
-> 状态：**设计稿（未实现）**  
+> 状态：**已实现（P0+P1）**  
 > 关联：[InfTest_主Agent接口未实现项清单 §2.5](./InfTest_主Agent接口未实现项清单.md#25-测试用例下发重启) · [InfTest_主Agent状态机SkillHook设计](./InfTest_主Agent状态机SkillHook设计.md)
 
 ---
 
 ## 1. 背景与目标
 
-### 1.1 现状
+### 1.1 现状（2026-06-01 更新）
 
-当前一个 `exec_id` 对应 **一个串行队列**（`execution/case_queue.json`，`mode: "serial"`）：
+**已实现 `device_parallel` 模式**（env `INFTEST_CASE_QUEUE_MODE=device_parallel`）。默认仍为 `serial`。
+
+串行模式（默认）下，一个 `exec_id` 对应 **一个串行队列**（`execution/case_queue.json`，`mode: "serial"`）：
 
 - **COORDINATE（一次）**：设备调度 Adapter 读 `device_agent/devices.json`，轮询把 case 绑到设备，写入 `device_scheduling/device_case_bind.json`（及 `.full.json` 备份）。
 - **EXECUTING（串行）**：`ExecutionSkill` 循环 `nextPendingCase` → 切片 bind → `await invoke` 执行 Agent → 合并 `case_result` → 逐条 proxy 上报。

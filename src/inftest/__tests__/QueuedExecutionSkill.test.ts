@@ -5,6 +5,7 @@ import { ProxyClient } from '../adapters/ProxyClient.js'
 import { registerInfTestSessionManager } from '../taskSessionRegistry.js'
 import { TaskSessionManager } from '../TaskSessionManager.js'
 import {
+  caseQueuePath,
   initCaseExecutionQueue,
   readCaseQueueMode,
   resolveDeviceCaseBindMapKey,
@@ -14,16 +15,53 @@ import { perCaseResultPath } from '../server/caseExecutionPaths.js'
 import { ExecutionSkill } from '../skills/ExecutionSkill.js'
 import type { InvokeSubAgentInput, InvokeSubAgentOutput } from '../adapters/SubAgentAdapter.js'
 import type { SkillInput } from '../skills/types.js'
+import type { DevicesOccupyRequest } from '../adapters/ProxyClient.js'
 import type { TaskUpdate } from '../schemas/update.js'
 
 const roots: string[] = []
 let invokeCount = 0
 let proxyUpdates: TaskUpdate[] = []
+let deviceOccupyCalls: DevicesOccupyRequest[] = []
+let deviceReleaseCalls: DevicesOccupyRequest[] = []
 let originalReportTaskUpdate: ProxyClient['reportTaskUpdate']
+let originalReportDevicesOccupy: ProxyClient['reportDevicesOccupy']
+let originalReportDevicesReleases: ProxyClient['reportDevicesReleases']
+
+function writeDeviceOccupancyPrereqs(
+  workspace: string,
+  taskId: string,
+  planId = 'plan-queue-test',
+): void {
+  mkdirSync(join(workspace, 'input'), { recursive: true })
+  writeFileSync(
+    join(workspace, 'input', 'task_detail.json'),
+    `${JSON.stringify(
+      {
+        exec_id: taskId,
+        task_id: taskId,
+        plan_id: planId,
+        task_target: 'queue test',
+        task_config: {
+          enable_case_generation: true,
+          enable_device_manager: true,
+          enable_test_execution: true,
+          enable_result_analysis: true,
+        },
+      },
+      null,
+      2,
+    )}\n`,
+    'utf8',
+  )
+}
 
 function installProxyCapture(): void {
   proxyUpdates = []
+  deviceOccupyCalls = []
+  deviceReleaseCalls = []
   originalReportTaskUpdate = ProxyClient.prototype.reportTaskUpdate
+  originalReportDevicesOccupy = ProxyClient.prototype.reportDevicesOccupy
+  originalReportDevicesReleases = ProxyClient.prototype.reportDevicesReleases
   ProxyClient.prototype.reportTaskUpdate = async function mockReportTaskUpdate(
     update: TaskUpdate,
   ) {
@@ -35,13 +73,77 @@ function installProxyCapture(): void {
       task_id: update.task_id,
     }
   }
+  ProxyClient.prototype.reportDevicesOccupy = async function mockOccupy(
+    body: DevicesOccupyRequest,
+  ) {
+    deviceOccupyCalls.push(body)
+    return {
+      accepted: true as const,
+      exec_id: body.exec_id,
+      plan_id: body.plan_id,
+      device_count: body.device_ids.length,
+    }
+  }
+  ProxyClient.prototype.reportDevicesReleases = async function mockRelease(
+    body: DevicesOccupyRequest,
+  ) {
+    deviceReleaseCalls.push(body)
+  }
 }
 
 function restoreProxyCapture(): void {
   if (originalReportTaskUpdate) {
     ProxyClient.prototype.reportTaskUpdate = originalReportTaskUpdate
   }
+  if (originalReportDevicesOccupy) {
+    ProxyClient.prototype.reportDevicesOccupy = originalReportDevicesOccupy
+  }
+  if (originalReportDevicesReleases) {
+    ProxyClient.prototype.reportDevicesReleases = originalReportDevicesReleases
+  }
   proxyUpdates = []
+  deviceOccupyCalls = []
+  deviceReleaseCalls = []
+}
+
+function makeWorkspaceWithTestCasesOnly(
+  taskId: string,
+  caseIds: Array<{ caseId: string; title: string }>,
+): string {
+  const workspace = join(
+    '/tmp',
+    `inftest-auto-queue-${Date.now()}-${Math.random()}`,
+  )
+  roots.push(workspace)
+  mkdirSync(join(workspace, 'case_generation'), { recursive: true })
+  mkdirSync(join(workspace, 'device_scheduling'), { recursive: true })
+  writeFileSync(
+    join(workspace, 'case_generation', 'test_cases.json'),
+    `${JSON.stringify({
+      cases: caseIds.map(({ caseId, title }) => ({
+        case_id: caseId,
+        title,
+        conditions: '',
+        steps: [{ step_id: '1', action: 'step', expected: 'ok' }],
+      })),
+    })}\n`,
+    'utf8',
+  )
+  const deviceCase: Record<string, unknown> = {}
+  for (const { caseId } of caseIds) {
+    deviceCase[`dev-1::${caseId}`] = {
+      case_id: caseId,
+      case_name: caseId,
+      device_id: 'dev-1',
+    }
+  }
+  writeFileSync(
+    join(workspace, 'device_scheduling', 'device_case_bind.json'),
+    `${JSON.stringify({ device_case: deviceCase })}\n`,
+    'utf8',
+  )
+  writeDeviceOccupancyPrereqs(workspace, taskId)
+  return workspace
 }
 
 function makeQueuedWorkspace(
@@ -65,6 +167,7 @@ function makeQueuedWorkspace(
     'utf8',
   )
   initCaseExecutionQueue(workspace, taskId, caseIds)
+  writeDeviceOccupancyPrereqs(workspace, taskId)
   return workspace
 }
 
@@ -98,6 +201,7 @@ afterEach(() => {
   restoreProxyCapture()
   delete process.env.INFTEST_CASE_QUEUE_FAIL_FAST
   delete process.env.INFTEST_CASE_QUEUE_MODE
+  delete process.env.INFTEST_EXECUTION_LEGACY
   TaskSessionManager.clearAll()
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true })
@@ -166,6 +270,7 @@ function makeParallelQueuedWorkspace(
   )
   process.env.INFTEST_CASE_QUEUE_MODE = 'device_parallel'
   initCaseExecutionQueue(workspace, taskId, caseIds.map(row => row.caseId), 'device_parallel')
+  writeDeviceOccupancyPrereqs(workspace, taskId)
   return workspace
 }
 
@@ -220,6 +325,46 @@ test('ExecutionSkill invokes sub-agent once per queued case and merges case_resu
     'case-b',
     'case-c',
   ])
+  expect(deviceOccupyCalls.length).toBe(1)
+  expect(deviceReleaseCalls.length).toBe(1)
+  expect(deviceOccupyCalls[0]?.device_ids).toEqual(['dev-1'])
+  expect(deviceReleaseCalls[0]?.device_ids).toEqual(['dev-1'])
+})
+
+test('ExecutionSkill reports device occupy before invoke and release after queue', async () => {
+  installProxyCapture()
+  const workspace = makeQueuedWorkspace('exec-device-lease-001', ['case-a'])
+  const callOrder: string[] = []
+
+  class LeaseObservingSubAgent extends MockSubAgentAdapter {
+    override async invoke(input: InvokeSubAgentInput): Promise<InvokeSubAgentOutput> {
+      callOrder.push('invoke')
+      return super.invoke(input)
+    }
+  }
+
+  const originalOccupy = ProxyClient.prototype.reportDevicesOccupy
+  ProxyClient.prototype.reportDevicesOccupy = async function trackedOccupy(
+    body: DevicesOccupyRequest,
+  ) {
+    callOrder.push('occupy')
+    return originalOccupy.call(this, body)
+  }
+  const originalRelease = ProxyClient.prototype.reportDevicesReleases
+  ProxyClient.prototype.reportDevicesReleases = async function trackedRelease(
+    body: DevicesOccupyRequest,
+  ) {
+    callOrder.push('release')
+    return originalRelease.call(this, body)
+  }
+
+  registerInfTestSessionManager(new TaskSessionManager())
+  const skill = new ExecutionSkill(new LeaseObservingSubAgent() as never)
+  await skill.run(makeSkillInput(workspace, 'exec-device-lease-001'))
+
+  expect(callOrder).toEqual(['occupy', 'invoke', 'release'])
+  expect(deviceOccupyCalls[0]?.exec_id).toBe('exec-device-lease-001')
+  expect(deviceReleaseCalls[0]?.plan_id).toBe('plan-queue-test')
 })
 
 test('ExecutionSkill writes single-case bind slice before each invoke', async () => {
@@ -238,6 +383,7 @@ test('ExecutionSkill writes single-case bind slice before each invoke', async ()
     'utf8',
   )
   initCaseExecutionQueue(workspace, 'exec-bind-001', ['case-a', 'case-b'])
+  writeDeviceOccupancyPrereqs(workspace, 'exec-bind-001')
 
   const observedBindSizes: number[] = []
   class BindObservingSubAgent extends MockSubAgentAdapter {
@@ -491,4 +637,61 @@ test('ExecutionSkill fail-fast stops queue after failed case', async () => {
   expect(
     proxyUpdates.filter(update => update.proxy_status === 'FAILED').length,
   ).toBe(1)
+})
+
+test('ExecutionSkill auto-creates queue from test_cases when case_queue.json missing', async () => {
+  const workspace = makeWorkspaceWithTestCasesOnly('exec-auto-queue', [
+    { caseId: 'case-a', title: 'A' },
+    { caseId: 'case-b', title: 'B' },
+  ])
+  expect(existsSync(caseQueuePath(workspace))).toBe(false)
+
+  const skill = new ExecutionSkill(new MockSubAgentAdapter() as never, 30)
+  const result = await skill.run(makeSkillInput(workspace, 'exec-auto-queue'))
+
+  expect(result.status).toBe('SUCCESS')
+  expect(invokeCount).toBe(2)
+  expect(existsSync(caseQueuePath(workspace))).toBe(true)
+})
+
+test('ExecutionSkill INFTEST_EXECUTION_LEGACY forces single invoke without auto queue', async () => {
+  process.env.INFTEST_EXECUTION_LEGACY = '1'
+  const workspace = makeWorkspaceWithTestCasesOnly('exec-legacy', [
+    { caseId: 'case-a', title: 'A' },
+    { caseId: 'case-b', title: 'B' },
+  ])
+  mkdirSync(join(workspace, 'execution', 'results'), { recursive: true })
+  writeFileSync(
+    join(workspace, 'execution', 'results', 'case_result.json'),
+    `${JSON.stringify({
+      task_id: 'exec-legacy',
+      cases: [
+        {
+          case_id: 'case-a',
+          case_name: 'A',
+          status: 'pass',
+          token_consumption: { total: { total_tokens: 1 } },
+        },
+        {
+          case_id: 'case-b',
+          case_name: 'B',
+          status: 'pass',
+          token_consumption: { total: { total_tokens: 1 } },
+        },
+      ],
+    })}\n`,
+    'utf8',
+  )
+  writeFileSync(
+    join(workspace, 'execution', 'results', 'summary.json'),
+    `${JSON.stringify({ task_id: 'exec-legacy', total: 2, passed: 2, failed: 0 })}\n`,
+    'utf8',
+  )
+
+  const skill = new ExecutionSkill(new MockSubAgentAdapter() as never, 30)
+  const result = await skill.run(makeSkillInput(workspace, 'exec-legacy'))
+
+  expect(result.status).toBe('SUCCESS')
+  expect(invokeCount).toBe(1)
+  expect(existsSync(caseQueuePath(workspace))).toBe(false)
 })

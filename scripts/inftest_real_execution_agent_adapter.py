@@ -294,6 +294,37 @@ def write_text(path: Path, content: str) -> None:
     path.write_text(content, encoding="utf-8")
 
 
+def execution_model_from_plan_config(workspace: Path) -> str:
+    path = workspace / "input" / "plan_config.json"
+    if not path.is_file():
+        return ""
+    try:
+        payload = read_json(path)
+    except (json.JSONDecodeError, OSError):
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    model_config = payload.get("model_config")
+    if not isinstance(model_config, dict):
+        return ""
+    llm_metadata = model_config.get("llm_metadata")
+    if isinstance(llm_metadata, dict):
+        model_name = str(llm_metadata.get("model_name") or "").strip()
+        if model_name:
+            return model_name
+    return ""
+
+
+def resolve_execution_model(workspace: Path, cli_model: str = "") -> str:
+    explicit = cli_model.strip()
+    if explicit:
+        return explicit
+    from_plan = execution_model_from_plan_config(workspace)
+    if from_plan:
+        return from_plan
+    return os.environ.get("INFTEST_EXECUTION_MODEL", "glm-4.7").strip() or "glm-4.7"
+
+
 def load_user_instruction_text(workspace: Path) -> str:
     path = workspace / "input" / "user_instruction.json"
     if path.exists():
@@ -326,6 +357,7 @@ def build_command(
     agent_cwd: Path,
     case_result_path: Path,
     user_payload: str = "",
+    used_model: str = "",
 ) -> list[str]:
     explicit = os.environ.get("INFTEST_EXECUTION_AGENT_COMMAND", "").strip()
     if explicit:
@@ -357,7 +389,7 @@ def build_command(
 
     user_id = os.environ.get("INFTEST_EXECUTION_USER_ID", "u001")
     project_id = os.environ.get("INFTEST_PROJECT_ID", "xh")
-    model = os.environ.get("INFTEST_EXECUTION_MODEL", "glm-4.7")
+    model = resolve_execution_model(workspace, used_model)
     cmd = [
         python_bin,
         script,
@@ -388,6 +420,7 @@ def main() -> int:
     parser.add_argument("--workspace", required=True)
     parser.add_argument("--output-json", required=True)
     parser.add_argument("--user-payload", default="")
+    parser.add_argument("--used-model", default="")
     parser.add_argument("--case-result-path", default="")
     args = parser.parse_args()
 
@@ -546,6 +579,7 @@ def main() -> int:
         agent_cwd,
         case_result_path,
         user_payload=args.user_payload.strip() or load_user_instruction_text(workspace),
+        used_model=args.used_model,
     )
     invocation_path = logs_dir / "real_execution_agent_invocation.json"
     write_json(invocation_path, {"cwd": str(agent_cwd), "argv": cmd})

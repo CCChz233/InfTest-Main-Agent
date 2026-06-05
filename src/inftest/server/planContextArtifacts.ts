@@ -185,6 +185,17 @@ export async function persistTaskPublishContext(
     writeJsonFile(join(workspace, TASK_META_REL_PATH), { tasks: taskMeta })
   }
 
+  const strategies = Array.isArray(input.body.test_strategies)
+    ? input.body.test_strategies
+        .filter(v => typeof v === 'string' && v.trim())
+        .map(v => String(v).trim())
+    : []
+  if (strategies.length > 0) {
+    writeJsonFile(join(workspace, 'input', 'task_meta.json'), {
+      test_strategies: strategies,
+    })
+  }
+
   if (input.ensurePrd && input.prdSource) {
     const existing = await readPrdFromWorkspace(workspace)
     if (!existing) {
@@ -221,6 +232,38 @@ export function buildDeviceSchedulerExtraArgs(
   return args
 }
 
+function modelConfigRecord(
+  config: PlanConfigInfo | null | undefined,
+): Record<string, unknown> | null {
+  if (!config || typeof config !== 'object') return null
+  const raw = (config as Record<string, unknown>).model_config
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  return raw as Record<string, unknown>
+}
+
+/** LLM model name from backend plan_config_info.model_config.llm_metadata.model_name. */
+export function executionModelFromPlanConfig(
+  config: PlanConfigInfo | null | undefined,
+): string | null {
+  const modelConfig = modelConfigRecord(config)
+  if (!modelConfig) return null
+  const llm = modelConfig.llm_metadata
+  if (!llm || typeof llm !== 'object' || Array.isArray(llm)) return null
+  return stringField(llm as Record<string, unknown>, 'model_name')
+}
+
+export function executionModelFromWorkspace(workspace: string): string | null {
+  return executionModelFromPlanConfig(loadPlanConfig(workspace))
+}
+
+export function buildExecutionModelExtraArgs(
+  workspace: string,
+): Record<string, string> {
+  const model = executionModelFromWorkspace(workspace)
+  if (!model) return {}
+  return { used_model: model }
+}
+
 export function buildCaseGenExtraArgs(
   config: PlanConfigInfo | null,
 ): Record<string, string | number | boolean> {
@@ -231,7 +274,9 @@ export function buildCaseGenExtraArgs(
     args['max-depth'] = info.max_depth
   }
   if (info && typeof info.included_case_nums === 'number') {
-    args['max-cases'] = info.included_case_nums
+    // 平台默认 included_case_nums=5 时 cli 易报「子节点预算过小」，抬到 20
+    args['max-cases'] =
+      info.included_case_nums <= 5 ? 20 : info.included_case_nums
   }
   if (typeof config.llm_model_config_id === 'number' && config.llm_model_config_id > 0) {
     args['llm-model-config-id'] = config.llm_model_config_id

@@ -542,6 +542,76 @@ function treeNodeToManualCase(node: CaseTreeNode): ManualCase | null {
   }
 }
 
+export type CaseTracingLabels = {
+  case_code: string
+  case_name: string
+}
+
+/** Langfuse case-level metadata: code defaults to case_id; name from manual or publish fields. */
+export function resolveCaseTracingLabels(
+  caseId: string,
+  opts?: { manual?: ManualCase; publishRaw?: CasePublishCaseInput },
+): CaseTracingLabels {
+  const manual = opts?.manual
+  const raw = opts?.publishRaw
+  const caseName =
+    manual?.case_name ??
+    (raw ? stringField(raw, 'case_name') ?? stringField(raw, 'title') : null) ??
+    caseId
+  const caseCode = (raw ? stringField(raw, 'case_code') : null) ?? caseId
+  return { case_code: caseCode, case_name: caseName }
+}
+
+/** Index case_id → tracing labels from workspace test_cases and case_publish_request. */
+export function loadCaseTracingLabelsIndex(
+  workspace: string,
+): Map<string, CaseTracingLabels> {
+  const index = new Map<string, CaseTracingLabels>()
+
+  const testCasesPath = join(workspace, 'case_generation', 'test_cases.json')
+  if (existsSync(testCasesPath)) {
+    try {
+      const payload = JSON.parse(readFileSync(testCasesPath, 'utf8')) as unknown
+      for (const manual of readExecutableCasesFromTestCases(payload)) {
+        index.set(
+          manual.case_id,
+          resolveCaseTracingLabels(manual.case_id, { manual }),
+        )
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  const publishPath = join(workspace, 'input', 'case_publish_request.json')
+  if (existsSync(publishPath)) {
+    try {
+      const artifact = JSON.parse(readFileSync(publishPath, 'utf8')) as Record<
+        string,
+        unknown
+      >
+      const cases = artifact.cases
+      if (Array.isArray(cases)) {
+        for (const item of cases) {
+          if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+          const raw = item as CasePublishCaseInput
+          const caseId = stringField(raw, 'case_id')
+          if (!caseId) continue
+          const manual = casePublishCaseToManualCase(raw)
+          index.set(
+            caseId,
+            resolveCaseTracingLabels(caseId, { manual, publishRaw: raw }),
+          )
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return index
+}
+
 export function readExecutableCasesFromTestCases(payload: unknown): ManualCase[] {
   if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
     return []

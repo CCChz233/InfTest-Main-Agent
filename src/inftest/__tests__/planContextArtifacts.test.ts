@@ -1,6 +1,11 @@
 import { expect, test } from 'bun:test'
+import { mkdtempSync, mkdirSync, writeFileSync } from 'fs'
+import { join } from 'path'
+import { tmpdir } from 'os'
 import {
   buildCaseGenExtraArgs,
+  buildExecutionModelExtraArgs,
+  executionModelFromPlanConfig,
   parsePlanDetailFromBody,
   parsePlanQaList,
   parseTaskMetaFromPublishBody,
@@ -65,4 +70,41 @@ test('buildCaseGenExtraArgs maps case_generate_info', () => {
   )
   expect(args['max-depth']).toBe(4)
   expect(args['max-cases']).toBe(10)
+})
+
+test('buildCaseGenExtraArgs enforces minimum node budget for cli agent', () => {
+  const args = buildCaseGenExtraArgs(
+    parsePlanConfigInfo({
+      case_generate_info: { max_depth: 5, included_case_nums: 5 },
+    }),
+  )
+  expect(args['max-cases']).toBe(20)
+})
+
+test('executionModelFromPlanConfig reads llm_metadata.model_name', () => {
+  const model = executionModelFromPlanConfig(
+    parsePlanConfigInfo({
+      model_config: {
+        llm_metadata: { model_name: 'deepseek-v4-flash' },
+      },
+    }),
+  )
+  expect(model).toBe('deepseek-v4-flash')
+})
+
+test('buildExecutionModelExtraArgs returns used_model from workspace plan_config', () => {
+  const workspace = mkdtempSync(join(tmpdir(), 'inftest-exec-model-'))
+  mkdirSync(join(workspace, 'input'), { recursive: true })
+  writeFileSync(
+    join(workspace, 'input', 'plan_config.json'),
+    `${JSON.stringify({
+      model_config: {
+        llm_metadata: { model_name: 'deepseek-v4-flash' },
+      },
+    })}\n`,
+    'utf8',
+  )
+  expect(buildExecutionModelExtraArgs(workspace)).toEqual({
+    used_model: 'deepseek-v4-flash',
+  })
 })

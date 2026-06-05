@@ -1,4 +1,5 @@
 import type { PlanDetailInfo } from './adapters/ProxyClient.js'
+import { sanitizePlanDetailTarget } from './server/planDetailContent.js'
 import type { PlanQaEntry } from './server/planContextArtifacts.js'
 
 function extractJsonObject(text: string): string | null {
@@ -24,12 +25,21 @@ function normalizePlanDetail(record: Record<string, unknown>): PlanDetailInfo {
   }
 }
 
+const REVISION_SYSTEM_PROMPT = [
+  '你是 InfTest 测试计划修订助手。只返回 JSON，不要 markdown 代码块。',
+  '根据用户指令更新 plan_detail，保留全部 7 个字段，使用简体中文，风格与测试管理平台计划详情一致。',
+  '字段含义：test_objectives=测试目标；test_scope=测试范围；test_target=被测对象/模块（勿单独填项目名称）；',
+  'test_environment=测试环境；resources=资源分工；schedule=进度；deliverables=交付物。',
+  '输出键：plan_detail（7 字段对象）、revision_summary（简短中文修订说明）。',
+].join('\n')
+
 export type RevisePlanWithLlmInput = {
   plan_id: string
   user_instruction: string
   current_plan_detail: PlanDetailInfo
   plan_qa_list?: PlanQaEntry[]
   remark?: string | null
+  project_name?: string | null
 }
 
 export type RevisePlanWithLlmResult = {
@@ -63,15 +73,11 @@ export async function revisePlanWithLlm(
       : ''
 
   const prompt = [
-    'You are an InfTest planning assistant revising a test plan.',
-    'Apply the user instruction to update the plan. Keep all seven sections.',
-    'Return JSON only with keys: plan_detail, revision_summary.',
-    'plan_detail must include exactly: test_objectives, test_scope, test_target,',
-    'test_environment, resources, schedule, deliverables (all strings).',
-    'revision_summary is a short markdown paragraph describing what changed (Chinese OK).',
+    '请根据用户指令修订测试计划。',
     `plan_id=${input.plan_id}`,
     `user_instruction=${input.user_instruction}`,
     input.remark ? `remark=${input.remark}` : '',
+    input.project_name ? `project_name=${input.project_name}` : '',
     `current_plan_detail=${JSON.stringify(input.current_plan_detail)}`,
     qaBlock ? `plan_qa_history=\n${qaBlock}` : '',
   ]
@@ -90,7 +96,7 @@ export async function revisePlanWithLlm(
       messages: [
         {
           role: 'system',
-          content: 'Return JSON only. No markdown fence.',
+          content: REVISION_SYSTEM_PROMPT,
         },
         { role: 'user', content: prompt },
       ],
@@ -120,7 +126,10 @@ export async function revisePlanWithLlm(
     !Array.isArray(record.plan_detail)
       ? (record.plan_detail as Record<string, unknown>)
       : record
-  const plan_detail = normalizePlanDetail(detailRaw)
+  let plan_detail = normalizePlanDetail(detailRaw)
+  plan_detail = sanitizePlanDetailTarget(plan_detail, {
+    project_name: input.project_name,
+  })
   const summary_markdown = stringValue(
     record.revision_summary,
     '测试计划已根据用户指令更新。',

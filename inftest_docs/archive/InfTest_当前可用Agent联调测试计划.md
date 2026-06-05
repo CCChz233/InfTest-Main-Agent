@@ -24,7 +24,7 @@
 
 原来的 deterministic fake E2E 不变，仍用 `make fake-e2e` 验收基础闭环。
 
-明天服务器联调优先看：[InfTest 服务器部署联调手册](./InfTest_服务器部署联调手册.md)。
+服务器联调优先看：[InfTest 快速上手](./InfTest_快速上手.md) · [服务器部署流程](./InfTest_服务器部署流程与注意事项.md)。
 
 > 注意：真实执行 Agent 和报告 Agent 是 CLI 调用，不是 HTTP 调用。HTTP 只是未来平台启动 InfTest 主 Agent 的外部入口。
 

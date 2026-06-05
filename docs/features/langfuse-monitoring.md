@@ -191,11 +191,55 @@ docker run -d \
 
 如果没有自部署需求，可以直接使用 [Langfuse Cloud](https://cloud.langfuse.com)，提供免费额度可用于测试。
 
-## 十、相关文件
+## 十、InfTest 任务 trace（与 CCB 分离）
+
+InfTest 主 Agent（`:8787` / `StatefulRunner`）使用 **另一套** 埋点，完整规范见 **`inftest_docs/AGENT_CONTEXT.md` §12**。
+
+### 10.1 与 CCB 的差异
+
+| 项 | CCB | InfTest |
+|----|-----|---------|
+| 结构 | agent → generation → tool 树 | **平铺**子 span（均挂任务根下） |
+| 聚合 | CCB session | **一任务一 traceId**，`sessionId` = `exec_id` |
+| 续跑 | — | `acquireInfTestTaskTrace` / `pauseInfTestTaskTrace`（PAUSE 不新建 trace） |
+
+### 10.2 metadata 约定
+
+**所有 span 必有四元组：** `task_id`、`task_name`、`plan_id`、`plan_name`（缺省有兜底，见 `applyQuadFallback`）。
+
+| `log_scope` | 场景 | 额外字段 |
+|-------------|------|----------|
+| `task` | 阶段 span（Plan、DATA_GEN、DEVICE_SCHEDULING、RESULT_ANALYSIS） | `module` |
+| `case` | 队列执行时每条用例的 `Executor` span | `case_id`、`case_code`、`case_name`（可选 `device_id`） |
+
+- **`case_id`**：用例主键  
+- **`case_name`**：可读名称（`case_name` 或 `title`）  
+- **`case_code`**：业务编号（如 `TC-001`）；平台未传时等于 `case_id`
+
+**执行大一统（2026-06-04）：** 有 `test_cases.json` 即自动建 `case_queue.json` 并 per-case 执行；Mongo 可**固定**筛 `metadata.log_scope=case`。例外：无用例或 `INFTEST_EXECUTION_LEGACY=1` 才走单次 Legacy（`log_scope=task`）。
+
+### 10.3 实现与运维
+
+| 路径 | 说明 |
+|------|------|
+| `src/inftest/langfuse/taskTrace.ts` | trace 生命周期、`runInfTestSpan` |
+| `src/inftest/langfuse/taskTracePersistence.ts` | `execution/langfuse_task_trace.json` |
+| `src/inftest/server/caseExecutionQueue.ts` | `ensureCaseExecutionQueueFromWorkspace`、`runCaseWithTracing` |
+| `src/inftest/skills/ExecutionSkill.ts` | 自动建队 + 队列执行 |
+| `/etc/inftest-main-agent/env` | `LANGFUSE_*`；可选 `INFTEST_EXECUTION_LEGACY=1`（调试用） |
+
+验收：§12.8（烟雾 `lf-smoke-001`；全链路有 test_cases 即应看到多条 `log_scope=case` 的 Executor）。
+
+**不要**用 CCB 的 `createTrace` / `getSessionId()` 代替 InfTest 任务 trace。
+
+## 十一、相关文件
 
 | 文件 | 说明 |
 |------|------|
 | `src/services/langfuse/client.ts` | OTel Provider 初始化、生命周期管理 |
+| `src/inftest/langfuse/` | InfTest 任务 trace / 平铺 span / 四元组与 case metadata（见 AGENT_CONTEXT §12） |
+| `src/inftest/langfuse/taskTracePersistence.ts` | 一任务一 trace 的磁盘续接 |
+| `src/inftest/server/caseExecutionQueue.ts` | 队列与 `runCaseWithTracing` |
 | `src/services/langfuse/tracing.ts` | Trace/Span 创建和观察记录 |
 | `src/services/langfuse/convert.ts` | Message 格式转换 |
 | `src/services/langfuse/sanitize.ts` | 数据脱敏 |
